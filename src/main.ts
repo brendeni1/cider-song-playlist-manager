@@ -951,9 +951,35 @@ const { plugin, customElementName } = definePluginContext({
       childList: true,
       subtree: true,
     });
+    /**
+     * Locate the native now-playing "Add to Playlist" button.
+     *
+     * Cider 4.1+ renders it as a ContextMenuIconButton with a title attribute,
+     * while Cider < 4.1 uses a positional button inside #lcdplayer-controls-listen.
+     * Rather than sniffing the app version (no stable API for it), we feature-detect:
+     * the new selector only exists on 4.1+, so we try it first and fall back to the
+     * legacy selector on older builds. Result is identical to a version check, but
+     * it can't get out of sync with Cider's actual DOM.
+     */
+    const ADD_BTN_SELECTOR_NEW =
+      'button[sfc-name="ContextMenuIconButton"][title="Add to Playlist"]';
+    const ADD_BTN_SELECTOR_LEGACY =
+      '#lcdplayer-controls-listen > div.item-actions.item-actions-glass > button:nth-child(3)';
+
+    function findNowPlayingAddButton(): HTMLElement | null {
+      // Cider 4.1+: skip any match that lives inside a track row so we only ever
+      // grab the now-playing bar button.
+      const candidates = document.querySelectorAll<HTMLElement>(ADD_BTN_SELECTOR_NEW);
+      for (const el of Array.from(candidates)) {
+        if (el.closest('.ri-list-item, .library-song-item, [data-item-id]')) continue;
+        return el;
+      }
+      // Cider < 4.1
+      return document.querySelector<HTMLElement>(ADD_BTN_SELECTOR_LEGACY);
+    }
+
     function interceptAddToPlaylistButton() {
-      // Find the native Add to Playlist button using the selector you provided
-      const addToPlaylistBtn = document.querySelector('#lcdplayer-controls-listen > div.item-actions.item-actions-glass > button:nth-child(3)') as HTMLElement;
+      const addToPlaylistBtn = findNowPlayingAddButton();
       
       if (addToPlaylistBtn && !addToPlaylistBtn.dataset.intercepted) {
         console.log('Found native Add to Playlist button, intercepting...');
