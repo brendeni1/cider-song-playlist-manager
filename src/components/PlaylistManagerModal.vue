@@ -10,6 +10,7 @@ interface PlaylistCheckState {
   originalState: boolean;
   lastModified?: Date;
   artworkUrl?: string;
+  pulse?: boolean; // true briefly after a toggle, drives the click animation
 }
 
 const props = defineProps<{
@@ -29,8 +30,7 @@ const processing = ref(false);
 const searchQuery = ref("");
 const aborted = ref(false);
 const cacheUsed = ref(false);
-const accentColor = ref("30, 0, 0"); // RGB triplet for --modal-accent
-const accentIsLight = ref(false);
+const closing = ref(false); // true while the exit animation plays
 let musicKitInstance: MusicKit.MusicKitInstance | null = null;
 
 // Captured from the first v3 GET call — reused for DELETE which v3 doesn't natively support
@@ -128,55 +128,98 @@ const changesCount = computed(() => {
     .length;
 });
 
-// ── Artwork colour extraction ────────────────────────────────────────────────
-function extractAccentFromImage(url: string): Promise<{ r: number; g: number; b: number }> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      try {
-        const size = 40; // sample at small size for speed
-        const canvas = document.createElement("canvas");
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext("2d")!;
-        ctx.drawImage(img, 0, 0, size, size);
-        const data = ctx.getImageData(0, 0, size, size).data;
+// ── Artwork palette extraction ───────────────────────────────────────────────
+// Pulls two colours from the artwork, the way Cider's own pages do:
+//   tint   – the dominant hue by area, used for the glass background
+//   accent – the most vivid hue, used for checkboxes / primary button / glows
+// Both are picked from a hue histogram (instead of averaging every pixel, which
+// blends everything into mud). Greyscale artwork gets a neutral grey/white
+// palette, like Cider's grey Play button on black & white covers.
+interface ArtworkPalette {
+  tint: string;
+  accent: string;
+  onAccent: string; // readable text colour on top of the accent
+}
 
-        // Weighted average that down-weights near-grey/near-white/near-black pixels
-        // to surface the actual accent hue
-        let rSum = 0, gSum = 0, bSum = 0, weight = 0;
-        for (let i = 0; i < data.length; i += 4) {
-          const r = data[i], g = data[i + 1], b = data[i + 2];
-          const max = Math.max(r, g, b);
-          const min = Math.min(r, g, b);
-          const saturation = max === 0 ? 0 : (max - min) / max;
-          const lightness = (max + min) / 510; // 0-1
-          // Prefer vivid mid-tone pixels
-          const w = saturation * (1 - Math.abs(lightness - 0.45));
-          rSum += r * w;
-          gSum += g * w;
-          bSum += b * w;
-          weight += w;
-        }
+const HUE_BINS = 24;
 
-        if (weight < 1) {
-          // Image is basically greyscale — fall back to a dark neutral
-          resolve({ r: 30, g: 20, b: 20 });
-        } else {
-          resolve({
-            r: Math.round(rSum / weight),
-            g: Math.round(gSum / weight),
-            b: Math.round(bSum / weight),
-          });
-        }
-      } catch {
-        resolve({ r: 30, g: 0, b: 0 });
-      }
-    };
-    img.onerror = () => resolve({ r: 30, g: 0, b: 0 });
-    img.src = url;
-  });
+interface HueBin { w: number; x: number; y: number; s: number; l: number }
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v));
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return [0, 0, l];
+  const s = d / (1 - Math.abs(2 * l - 1));
+  let h: number;
+  if (max === r) h = ((g - b) / d) % 6;
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  h *= 60;
+  if (h < 0) h += 360;
+  return [h, s, l];
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const hp = (((h % 360) + 360) % 360) / 60;
+  const x = c * (1 - Math.abs((hp % 2) - 1));
+  let r1 = 0, g1 = 0, b1 = 0;
+  if (hp < 1) { r1 = c; g1 = x; }
+  else if (hp < 2) { r1 = x; g1 = c; }
+  else if (hp < 3) { g1 = c; b1 = x; }
+  else if (hp < 4) { g1 = x; b1 = c; }
+  else if (hp < 5) { r1 = x; b1 = c; }
+  else { r1 = c; b1 = x; }
+  const m = l - c / 2;
+  return [
+    Math.round((r1 + m) * 255),
+    Math.round((g1 + m) * 255),
+    Math.round((b1 + m) * 255),
+  ];
+}
+
+function newBins(): HueBin[] {
+  return Array.from({ length: HUE_BINS }, () => ({ w: 0, x: 0, y: 0, s: 0, l: 0 }));
+}
+
+function addToBin(bins: HueBin[], h: number, s: number, l: number, w: number) {
+  if (w <= 0) return;
+  const bin = bins[Math.floor(h / (360 / HUE_BINS)) % HUE_BINS];
+  const rad = (h * Math.PI) / 180;
+  bin.w += w;
+  bin.x += Math.cos(rad) * w;
+  bin.y += Math.sin(rad) * w;
+  bin.s += s * w;
+  bin.l += l * w;
+}
+
+/** Winning hue bin (neighbours count too, so a hue split across a bin edge still wins). */
+function dominantHue(bins: HueBin[]): { h: number; s: number; l: number } | null {
+  let best = -1;
+  let bestScore = 0;
+  for (let i = 0; i < HUE_BINS; i++) {
+    const score =
+      bins[i].w +
+      0.5 * (bins[(i + HUE_BINS - 1) % HUE_BINS].w + bins[(i + 1) % HUE_BINS].w);
+    if (score > bestScore) {
+      bestScore = score;
+      best = i;
+    }
+  }
+  if (best < 0 || bins[best].w <= 0) return null;
+  const b = bins[best];
+  return {
+    h: ((Math.atan2(b.y, b.x) * 180) / Math.PI + 360) % 360,
+    s: b.s / b.w,
+    l: b.l / b.w,
+  };
 }
 
 function relativeLuminance(r: number, g: number, b: number): number {
@@ -187,15 +230,104 @@ function relativeLuminance(r: number, g: number, b: number): number {
   return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
 }
 
-async function applyAccentColor() {
+function toRgbString(rgb: [number, number, number]): string {
+  return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+}
+
+function buildPalette(
+  tint: [number, number, number],
+  accent: [number, number, number]
+): ArtworkPalette {
+  const light = relativeLuminance(...accent) > 0.35;
+  return {
+    tint: toRgbString(tint),
+    accent: toRgbString(accent),
+    onAccent: light ? "rgb(24, 24, 28)" : "rgb(255, 255, 255)",
+  };
+}
+
+function extractPalette(url: string): Promise<ArtworkPalette | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      try {
+        const size = 48; // sample small for speed
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+        ctx.drawImage(img, 0, 0, size, size);
+        const data = ctx.getImageData(0, 0, size, size).data;
+
+        const areaBins = newBins();
+        const vividBins = newBins();
+        let counted = 0;
+        let areaTotal = 0;
+
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] < 128) continue;
+          counted++;
+          const [h, s, l] = rgbToHsl(data[i], data[i + 1], data[i + 2]);
+          if (l < 0.04 || l > 0.96) continue;
+
+          // Area weight: how much of the artwork is this hue (ignores washed-out
+          // and near-black pixels, where JPEG noise fakes saturation)
+          const wa = s >= 0.12 && l > 0.08 ? s * (1 - Math.abs(l - 0.45)) : 0;
+          // Vivid weight: strongly favours punchy mid-tone pixels
+          const wv =
+            s >= 0.3 && l > 0.15 && l < 0.9
+              ? s * s * Math.max(0, 1 - Math.abs(l - 0.55) * 1.5)
+              : 0;
+
+          areaTotal += wa;
+          addToBin(areaBins, h, s, l, wa);
+          addToBin(vividBins, h, s, l, wv);
+        }
+
+        const dom = dominantHue(areaBins);
+        const neutral = counted === 0 || !dom || areaTotal / counted < 0.05;
+
+        if (neutral) {
+          // Greyscale artwork — neutral glass with a light grey accent
+          resolve(buildPalette(hslToRgb(0, 0, 0.28), [236, 236, 240]));
+          return;
+        }
+
+        const vivid = dominantHue(vividBins) ?? dom!;
+        const tint = hslToRgb(dom!.h, clamp(dom!.s * 0.85, 0.22, 0.65), 0.3);
+        const accent = hslToRgb(
+          vivid.h,
+          clamp(vivid.s, 0.6, 0.95),
+          clamp(vivid.l, 0.58, 0.68)
+        );
+        resolve(buildPalette(tint, accent));
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+const palette = ref<ArtworkPalette | null>(null);
+
+// Until the palette arrives the CSS falls back to Cider's own --keyColor
+const paletteStyle = computed(() =>
+  palette.value
+    ? {
+        "--pm-tint": palette.value.tint,
+        "--pm-accent": palette.value.accent,
+        "--pm-on-accent": palette.value.onAccent,
+      }
+    : {}
+);
+
+async function applyPalette() {
   if (!props.songArtwork) return;
-  const { r, g, b } = await extractAccentFromImage(props.songArtwork);
-  // Darken slightly so the gradient base is deep enough for dark text to pop
-  const dr = Math.round(r * 0.6);
-  const dg = Math.round(g * 0.6);
-  const db = Math.round(b * 0.6);
-  accentColor.value = `${dr}, ${dg}, ${db}`;
-  accentIsLight.value = relativeLuminance(dr, dg, db) > 0.179;
+  const result = await extractPalette(props.songArtwork);
+  if (result && !closing.value) palette.value = result;
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -208,7 +340,7 @@ onMounted(async () => {
   }
   aborted.value = false;
   // Kick off colour extraction in parallel — doesn't block playlist loading
-  applyAccentColor();
+  applyPalette();
   await loadPlaylists();
 });
 
@@ -517,6 +649,11 @@ async function checkSongInPlaylistWithCache(
 
 function togglePlaylist(playlist: PlaylistCheckState) {
   playlist.isInPlaylist = !playlist.isInPlaylist;
+  // Drives the pop / ripple animation on the row and checkbox
+  playlist.pulse = true;
+  setTimeout(() => {
+    playlist.pulse = false;
+  }, 450);
 }
 
 async function applyChanges() {
@@ -736,13 +873,24 @@ async function removeSongFromPlaylist(playlistId: string) {
 }
 
 function closeModal() {
+  if (closing.value) return;
   aborted.value = true;
-  
-  if (props.onClose) {
-    props.onClose();
-  }
+  closing.value = true;
 
-  emits("dialogClose");
+  const finish = () => {
+    if (props.onClose) {
+      props.onClose();
+    }
+    emits("dialogClose");
+  };
+
+  // Let the exit animation play before the dialog is torn down
+  const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  if (reduceMotion) {
+    finish();
+  } else {
+    setTimeout(finish, 230);
+  }
 }
 
 function refreshPlaylists() {
@@ -755,14 +903,13 @@ function refreshPlaylists() {
 
 <template>
   <div class="modal-content plugin-base playlist-manager-modal"
-    :style="{
-      '--modal-accent': `rgb(${accentColor})`,
-    }"
-    :class="{ 'accent-is-light': accentIsLight }"
+    :style="paletteStyle"
+    :class="{ closing }"
   >
-    <!-- Blurred background layer that picks up nowPlaying colours -->
+    <!-- Liquid-glass layers: blur → artwork tint → specular sheen -->
     <div class="modal-bg-blur" aria-hidden="true" />
     <div class="modal-bg-gradient" aria-hidden="true" />
+    <div class="modal-bg-sheen" aria-hidden="true" />
 
     <cider-modal-title-bar
       title="Manage Playlists"
@@ -814,12 +961,17 @@ function refreshPlaylists() {
         <div>Loading playlists...</div>
       </div>
 
-      <div v-else class="playlists-list">
+      <TransitionGroup v-else name="plist" tag="div" appear class="playlists-list">
         <div
-          v-for="playlist in filteredPlaylists"
+          v-for="(playlist, index) in filteredPlaylists"
           :key="playlist.id"
           class="playlist-item"
-          :class="{ changed: playlist.isInPlaylist !== playlist.originalState }"
+          :class="{
+            changed: playlist.isInPlaylist !== playlist.originalState,
+            'in-playlist': playlist.isInPlaylist,
+            pulse: playlist.pulse,
+          }"
+          :style="{ '--i': Math.min(index, 16) }"
           @click="togglePlaylist(playlist)"
         >
           <div class="playlist-artwork">
@@ -843,22 +995,33 @@ function refreshPlaylists() {
               :checked="playlist.isInPlaylist"
               @click.stop="togglePlaylist(playlist)"
             />
-            <span class="checkmark"></span>
+            <span class="checkmark">
+              <svg viewBox="0 0 18 18" aria-hidden="true">
+                <path class="check-path" d="M4.5 9.5l3 3 6-6.5" />
+              </svg>
+            </span>
           </label>
         </div>
 
-        <div v-if="filteredPlaylists.length === 0" class="no-playlists">
+        <div
+          v-if="filteredPlaylists.length === 0"
+          key="empty"
+          class="no-playlists"
+          :style="{ '--i': 0 }"
+        >
           <div v-if="searchQuery">No playlists match your search</div>
           <div v-else>You don't have any playlists yet</div>
         </div>
-      </div>
+      </TransitionGroup>
     </div>
 
     <div class="modal-footer">
       <div class="changes-info">
-        <span v-if="hasChanges"
-          >{{ changesCount }} change{{ changesCount !== 1 ? "s" : "" }}</span
-        >
+        <Transition name="pm-fade" mode="out-in">
+          <span v-if="hasChanges" :key="changesCount"
+            >{{ changesCount }} change{{ changesCount !== 1 ? "s" : "" }}</span
+          >
+        </Transition>
       </div>
       <div class="action-buttons">
         <button class="c-btn" @click="closeModal" :disabled="processing">
@@ -877,7 +1040,55 @@ function refreshPlaylists() {
 </template>
 
 <style scoped>
-/* ─── Enter animation (from your theme snippets) ─── */
+/* ─── Registered colour properties ───
+ * Typed with @property so the whole modal cross-fades to the artwork palette
+ * when extraction finishes, instead of snapping.
+ */
+@property --pm-tint {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgb(40, 28, 30);
+}
+@property --pm-accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgb(255, 0, 51);
+}
+@property --pm-on-accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: rgb(255, 255, 255);
+}
+
+/* ─── Keyframes ─── */
+/* Shell only animates transform. Opacity / filter on the shell would turn it
+ * into a "backdrop root" and stop the glass layers from blurring the app
+ * behind the modal, so the fades live on the layers + content instead. */
+@keyframes modalPop {
+  from { transform: translateY(16px) scale(0.94); }
+  to   { transform: none; }
+}
+
+@keyframes modalOut {
+  from { transform: none; }
+  to   { transform: translateY(10px) scale(0.96); }
+}
+
+@keyframes glassIn {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+@keyframes glassOut {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+
+@keyframes contentOut {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+
 @keyframes modalEnter {
   from {
     opacity: 0;
@@ -891,22 +1102,65 @@ function refreshPlaylists() {
   }
 }
 
+@keyframes itemIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes checkPop {
+  0%   { transform: scale(0.7); }
+  55%  { transform: scale(1.2); }
+  100% { transform: scale(1); }
+}
+
+@keyframes rowRipple {
+  from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--pm-accent) 50%, transparent); }
+  to   { box-shadow: 0 0 0 7px transparent; }
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to   { opacity: 0.6; }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
 /* ─── Shell ─── */
 .playlist-manager-modal {
+  --pm-tint: rgb(40, 28, 30);
+  --pm-accent: var(--keyColor, #ff0033);
+  --pm-on-accent: #fff;
+  --pm-spring: var(--ease_appleSpring, cubic-bezier(0.34, 1.45, 0.64, 1));
+
   height: 600px;
   width: 450px;
   display: grid;
   grid-template-rows: auto 1fr auto;
-  border-radius: 14px;
-  overflow: hidden;
+  border-radius: 24px;
   position: relative;
   isolation: isolate;
+  background: transparent !important;
+  box-shadow:
+    0 32px 80px rgb(0 0 0 / 50%),
+    0 8px 24px rgb(0 0 0 / 30%);
 
-  /* Play the enter animation using the same easing as your theme */
-  animation: modalEnter 0.35s var(--ease_appleSpring, cubic-bezier(0.25, 0.46, 0.45, 0.94)) both;
-  will-change: opacity, transform, filter;
+  /* Colours cross-fade to the artwork palette once it's been extracted */
+  transition:
+    --pm-tint 0.7s ease,
+    --pm-accent 0.7s ease,
+    --pm-on-accent 0.7s ease;
 
-  /* Thin iridescent border — same technique as .cider-sidebar::after */
+  animation: modalPop 0.55s var(--pm-spring) both;
+
+  /* Glass rim: bright specular edge top-left, accent-coloured glint bottom-right */
   &::after {
     content: "";
     position: absolute;
@@ -914,10 +1168,11 @@ function refreshPlaylists() {
     border: 1px solid transparent;
     border-radius: inherit;
     background: linear-gradient(
-        -70deg,
-        var(--modal-accent, white),
-        color-mix(in srgb, var(--modal-accent, white) 60%, white),
-        var(--modal-accent, white)
+        135deg,
+        rgb(255 255 255 / 55%),
+        rgb(255 255 255 / 8%) 30%,
+        rgb(255 255 255 / 2%) 60%,
+        color-mix(in srgb, var(--pm-accent) 55%, white 10%) 100%
       )
       border-box;
     -webkit-mask:
@@ -926,47 +1181,75 @@ function refreshPlaylists() {
     -webkit-mask-composite: xor;
     mask-composite: exclude;
     pointer-events: none;
-    opacity: 0.45;
-    filter: saturate(380%) contrast(100%) brightness(130%);
+    opacity: 0.75;
     z-index: 10;
   }
 }
 
-/* ─── Blurred backdrop — sits behind everything ─── */
-.modal-bg-blur {
+.playlist-manager-modal.closing {
+  animation: modalOut 0.22s ease-in both;
+  pointer-events: none;
+}
+
+/* Fade everything except the glass layers, which get their own fade below */
+.playlist-manager-modal.closing > :not([aria-hidden="true"]) {
+  animation: contentOut 0.16s ease-in both !important;
+}
+
+/* ─── Glass layers ─── */
+.modal-bg-blur,
+.modal-bg-gradient,
+.modal-bg-sheen {
   position: absolute;
   inset: 0;
-  backdrop-filter: blur(60px) saturate(380%) brightness(50%);
-  z-index: -2;
   border-radius: inherit;
+  pointer-events: none;
+  animation: glassIn 0.4s ease-out both;
+}
 
-  /* Light mode */
+.playlist-manager-modal.closing .modal-bg-blur,
+.playlist-manager-modal.closing .modal-bg-gradient,
+.playlist-manager-modal.closing .modal-bg-sheen {
+  animation: glassOut 0.22s ease-in both;
+}
+
+/* Frosted base — blurs whatever is behind the dialog */
+.modal-bg-blur {
+  z-index: -3;
+  background: rgb(10 10 12 / 45%);
+  backdrop-filter: blur(48px) saturate(220%) brightness(75%);
+
   body.body--light & {
-    backdrop-filter: blur(60px) saturate(380%) brightness(100%);
+    background: rgb(255 255 255 / 35%);
+    backdrop-filter: blur(48px) saturate(200%) brightness(105%);
   }
 }
 
-/* ─── Gradient tint — uses extracted artwork accent ─── */
+/* Artwork tint — translucent so the frosted layer shows through */
 .modal-bg-gradient {
-  position: absolute;
-  inset: 0;
+  z-index: -2;
   background: linear-gradient(
-    160deg,
-    color-mix(in srgb, var(--modal-accent, rgb(30,0,0)) 55%, rgb(0,0,0)) 0%,
-    color-mix(in srgb, var(--modal-accent, rgb(30,0,0)) 25%, rgb(0,0,0)) 55%,
-    rgb(0,0,0) 100%
+    165deg,
+    color-mix(in srgb, var(--pm-tint) 78%, transparent) 0%,
+    color-mix(in srgb, var(--pm-tint) 42%, transparent) 50%,
+    color-mix(in srgb, var(--pm-tint) 18%, rgb(0 0 0 / 55%)) 100%
   );
-  z-index: -1;
-  border-radius: inherit;
-  transition: background 0.6s ease;
 
   body.body--light & {
     background: linear-gradient(
-      160deg,
-      color-mix(in srgb, var(--modal-accent, rgb(240,232,232)) 35%, rgba(255,255,255,0.9)) 0%,
-      rgba(255,255,255,0.8) 100%
+      165deg,
+      color-mix(in srgb, var(--pm-tint) 35%, rgb(255 255 255 / 65%)) 0%,
+      rgb(255 255 255 / 55%) 100%
     );
   }
+}
+
+/* Specular highlight (top-left) + accent bloom (bottom-right) */
+.modal-bg-sheen {
+  z-index: -1;
+  background:
+    radial-gradient(120% 70% at 0% 0%, rgb(255 255 255 / 15%), transparent 55%),
+    radial-gradient(90% 60% at 100% 100%, color-mix(in srgb, var(--pm-accent) 22%, transparent), transparent 65%);
 }
 
 /* ─── Body ─── */
@@ -984,18 +1267,19 @@ function refreshPlaylists() {
   gap: 16px;
   padding: 12px 0 16px;
   border-bottom: 1px solid rgb(255 255 255 / 10%);
-  animation: modalEnter 0.35s var(--ease_appleSpring, cubic-bezier(0.25, 0.46, 0.45, 0.94)) both;
-  animation-delay: 40ms;
-  will-change: opacity, transform, filter;
+  animation: modalEnter 0.4s var(--pm-spring) both;
+  animation-delay: 60ms;
 }
 
 .song-artwork {
   width: 72px;
   height: 72px;
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
   flex-shrink: 0;
-  box-shadow: 0 4px 20px rgb(0 0 0 / 50%);
+  box-shadow:
+    0 8px 28px color-mix(in srgb, var(--pm-accent) 32%, rgb(0 0 0 / 40%)),
+    0 0 0 1px rgb(255 255 255 / 10%);
 }
 
 .song-artwork img {
@@ -1054,9 +1338,8 @@ function refreshPlaylists() {
   display: flex;
   align-items: center;
   gap: 8px;
-  animation: modalEnter 0.35s var(--ease_appleSpring, cubic-bezier(0.25, 0.46, 0.45, 0.94)) both;
-  animation-delay: 80ms;
-  will-change: opacity, transform, filter;
+  animation: modalEnter 0.4s var(--pm-spring) both;
+  animation-delay: 110ms;
 }
 
 .search-icons {
@@ -1070,13 +1353,13 @@ function refreshPlaylists() {
   border: none;
   padding: 6px;
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
   color: inherit;
   opacity: 0.6;
-  transition: all 0.2s;
+  transition: opacity 0.2s, background 0.2s, transform 0.3s var(--pm-spring);
 }
 
 .icon-btn:hover {
@@ -1085,30 +1368,38 @@ function refreshPlaylists() {
 }
 
 .icon-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.88);
 }
 
 .refresh-btn svg {
   width: 16px;
   height: 16px;
+  transition: transform 0.5s var(--pm-spring);
+}
+
+.refresh-btn:hover svg {
+  transform: rotate(180deg);
 }
 
 .search-input {
   flex: 1;
-  padding: 8px 12px;
+  padding: 9px 14px;
   border: 1px solid rgb(255 255 255 / 12%);
-  border-radius: 8px;
-  background: rgb(255 255 255 / 6%);
+  border-radius: 12px;
+  background: rgb(255 255 255 / 7%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
   color: inherit;
   font-size: 14px;
   outline: none;
-  transition: all 0.2s;
-  backdrop-filter: blur(10px);
+  transition: border-color 0.25s, background 0.25s, box-shadow 0.25s;
 }
 
 .search-input:focus {
-  border-color: color-mix(in display-p3, var(--nowPlaying-bgColor, var(--keyColor, #ff0033)) 80%, white 20%);
-  background: rgb(255 255 255 / 10%);
+  border-color: color-mix(in srgb, var(--pm-accent) 70%, white 20%);
+  background: rgb(255 255 255 / 11%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 8%),
+    0 0 0 3px color-mix(in srgb, var(--pm-accent) 24%, transparent);
 }
 
 .cache-indicator {
@@ -1117,11 +1408,6 @@ function refreshPlaylists() {
   animation: fadeIn 0.3s ease-in;
   display: flex;
   align-items: center;
-}
-
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to   { opacity: 0.6; }
 }
 
 /* ─── Loading ─── */
@@ -1139,13 +1425,9 @@ function refreshPlaylists() {
   width: 32px;
   height: 32px;
   border: 3px solid rgb(255 255 255 / 10%);
-  border-top-color: color-mix(in display-p3, var(--nowPlaying-bgColor, var(--keyColor, #ff0033)) 70%, white 30%);
+  border-top-color: var(--pm-accent);
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
 }
 
 /* ─── Playlist list ─── */
@@ -1153,14 +1435,35 @@ function refreshPlaylists() {
   flex: 1;
   overflow-y: auto;
   margin: 0 -20px;
-  padding: 4px 20px 8px;
-  animation: modalEnter 0.4s var(--ease_appleSpring, cubic-bezier(0.25, 0.46, 0.45, 0.94)) both;
-  animation-delay: 120ms;
-  will-change: opacity, transform, filter;
+  padding: 6px 20px 24px;
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  gap: 6px;
   align-content: start;
+
+  /* Soft fade where rows slide under the footer */
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+}
+
+.playlists-list::-webkit-scrollbar {
+  width: 10px;
+}
+
+.playlists-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.playlists-list::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 18%);
+  border-radius: 10px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+.playlists-list::-webkit-scrollbar-thumb:hover {
+  background: rgb(255 255 255 / 30%);
+  background-clip: padding-box;
 }
 
 .no-playlists {
@@ -1170,34 +1473,72 @@ function refreshPlaylists() {
 .playlist-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 8px;
-  border-radius: 8px;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
   cursor: pointer;
-  transition: background 0.2s, transform 0.15s;
   min-width: 0;
+  background: rgb(255 255 255 / 4%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 7%),
+    inset 0 0 0 1px rgb(255 255 255 / 4%);
+  transition:
+    background 0.25s ease,
+    box-shadow 0.25s ease,
+    transform 0.35s var(--pm-spring);
 }
 
 .playlist-item:hover {
-  background: rgb(255 255 255 / 7%);
+  background: rgb(255 255 255 / 9%);
+  transform: translateY(-1px);
 }
 
 .playlist-item:active {
-  transform: scale(0.99);
+  transform: scale(0.965);
+  transition-duration: 0.12s;
 }
 
+/* Already contains the song */
+.playlist-item.in-playlist {
+  background: color-mix(in srgb, var(--pm-accent) 10%, rgb(255 255 255 / 4%));
+}
+
+.playlist-item.in-playlist:hover {
+  background: color-mix(in srgb, var(--pm-accent) 16%, rgb(255 255 255 / 6%));
+}
+
+/* Pending change (will be added / removed on Done) */
 .playlist-item.changed {
-  background: color-mix(in display-p3, var(--nowPlaying-bgColor, var(--keyColor, #ff0033)) 20%, transparent);
+  background: color-mix(in srgb, var(--pm-accent) 22%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 10%),
+    inset 0 0 0 1px color-mix(in srgb, var(--pm-accent) 45%, transparent);
 }
 
 .playlist-item.changed:hover {
-  background: color-mix(in display-p3, var(--nowPlaying-bgColor, var(--keyColor, #ff0033)) 28%, transparent);
+  background: color-mix(in srgb, var(--pm-accent) 30%, transparent);
+}
+
+/* Click ripple ring */
+.playlist-item.pulse {
+  animation: rowRipple 0.5s ease-out;
+}
+
+/* Rows stagger in when the list first appears */
+.plist-enter-active {
+  animation: itemIn 0.5s var(--pm-spring) both;
+  animation-delay: calc(var(--i, 0) * 22ms);
+}
+
+/* Rows glide to their new spot when the sort order changes (toggle / search) */
+.plist-move {
+  transition: transform 0.5s var(--pm-spring);
 }
 
 .playlist-artwork {
   width: 30px;
   height: 30px;
-  border-radius: 4px;
+  border-radius: 6px;
   overflow: hidden;
   flex-shrink: 0;
   box-shadow: 0 2px 8px rgb(0 0 0 / 30%);
@@ -1259,13 +1600,32 @@ function refreshPlaylists() {
 }
 
 .checkmark {
-  display: block;
-  height: 17px;
-  width: 17px;
-  border: 1.5px solid rgb(255 255 255 / 30%);
-  border-radius: 4px;
-  transition: all 0.2s;
+  display: grid;
+  place-items: center;
+  height: 20px;
+  width: 20px;
+  border: 1.5px solid rgb(255 255 255 / 28%);
+  border-radius: 7px;
+  background: rgb(255 255 255 / 5%);
+  transition: background 0.25s, border-color 0.25s, box-shadow 0.25s;
   flex-shrink: 0;
+}
+
+.checkmark svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--pm-on-accent);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* The tick draws itself in */
+.check-path {
+  stroke-dasharray: 16;
+  stroke-dashoffset: 16;
+  transition: stroke-dashoffset 0.3s ease-out 0.06s;
 }
 
 .checkbox-container:hover .checkmark {
@@ -1273,19 +1633,19 @@ function refreshPlaylists() {
 }
 
 .checkbox-container input:checked ~ .checkmark {
-  background-color: color-mix(in srgb, var(--modal-accent, var(--keyColor, #ff0033)) 70%, white 30%);
-  border-color: color-mix(in srgb, var(--modal-accent, var(--keyColor, #ff0033)) 70%, white 30%);
+  background: var(--pm-accent);
+  border-color: color-mix(in srgb, var(--pm-accent) 70%, white 30%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 35%),
+    0 0 14px color-mix(in srgb, var(--pm-accent) 50%, transparent);
 }
 
-.checkbox-container input:checked ~ .checkmark::after {
-  content: "✓";
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  color: white;
-  font-size: 13px;
-  font-weight: bold;
+.checkbox-container input:checked ~ .checkmark .check-path {
+  stroke-dashoffset: 0;
+}
+
+.playlist-item.pulse .checkmark {
+  animation: checkPop 0.42s var(--pm-spring);
 }
 
 /* ─── Empty state ─── */
@@ -1302,15 +1662,12 @@ function refreshPlaylists() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 20px;
+  padding: 14px 20px 16px;
   border-top: 1px solid rgb(255 255 255 / 8%);
-  /* subtle extra blur strip at the bottom */
-  background: rgb(0 0 0 / 20%);
-  backdrop-filter: blur(20px) saturate(200%) brightness(60%);
+  background: linear-gradient(to top, rgb(0 0 0 / 30%), rgb(0 0 0 / 8%));
 
   body.body--light & {
-    background: rgb(255 255 255 / 30%);
-    backdrop-filter: blur(20px) saturate(200%) brightness(110%);
+    background: linear-gradient(to top, rgb(255 255 255 / 40%), rgb(255 255 255 / 15%));
   }
 }
 
@@ -1320,56 +1677,92 @@ function refreshPlaylists() {
   font-weight: 500;
 }
 
+.pm-fade-enter-active,
+.pm-fade-leave-active {
+  transition: opacity 0.15s ease, transform 0.25s var(--pm-spring);
+}
+
+.pm-fade-enter-from,
+.pm-fade-leave-to {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
 .action-buttons {
   display: flex;
   gap: 8px;
 }
 
-/* ─── Buttons ─── */
+/* ─── Buttons (pill glass, like Cider's Play / Shuffle) ─── */
 .c-btn {
-  padding: 8px 20px;
-  border-radius: 8px;
-  border: 1px solid rgb(255 255 255 / 10%);
+  padding: 8px 22px;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 12%);
   font-size: 14px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.2s;
-  background: rgb(255 255 255 / 8%);
+  background: rgb(255 255 255 / 9%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
   color: inherit;
-  backdrop-filter: blur(10px);
+  transition:
+    background 0.25s,
+    border-color 0.25s,
+    box-shadow 0.25s,
+    opacity 0.25s,
+    transform 0.35s var(--pm-spring);
 }
 
 .c-btn:hover:not(:disabled) {
-  background: rgb(255 255 255 / 14%);
-  border-color: rgb(255 255 255 / 18%);
+  background: rgb(255 255 255 / 15%);
+  border-color: rgb(255 255 255 / 20%);
 }
 
 .c-btn:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: scale(0.95);
+  transition-duration: 0.12s;
 }
 
 .c-btn.primary {
-  background: color-mix(in srgb, var(--nowPlaying-bgColor, var(--modal-accent, var(--keyColor, #ff0033))) 90%, white 10%);
-  border: 1px solid color-mix(in srgb, var(--nowPlaying-bgColor, var(--modal-accent, var(--keyColor, #ff0033))) 80%, white 20%);
-  color: white;
+  background: var(--pm-accent);
+  border-color: color-mix(in srgb, var(--pm-accent) 65%, white 35%);
+  color: var(--pm-on-accent);
   font-weight: 600;
-}
-
-.c-btn.primary:disabled {
-  background: color-mix(in srgb, var(--nowPlaying-bgColor, var(--modal-accent, var(--keyColor, #ff0033))) 30%, transparent 70%);
-  border: 1px solid color-mix(in srgb, var(--nowPlaying-bgColor, var(--modal-accent, var(--keyColor, #ff0033))) 40%, transparent 60%);
-  box-shadow: none;
-  color: rgb(255 255 255 / 40%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 35%),
+    0 4px 16px color-mix(in srgb, var(--pm-accent) 35%, transparent);
 }
 
 .c-btn.primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--nowPlaying-bgColor, var(--modal-accent, var(--keyColor, #ff0033))) 100%, white 0%);
+  background: color-mix(in srgb, var(--pm-accent) 88%, white 12%);
   transform: translateY(-1px);
-  box-shadow: 0 4px 20px color-mix(in srgb, var(--nowPlaying-bgColor, var(--modal-accent, var(--keyColor, #ff0033))) 75%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 40%),
+    0 6px 24px color-mix(in srgb, var(--pm-accent) 55%, transparent);
+}
+
+.c-btn.primary:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.c-btn.primary:disabled {
+  background: color-mix(in srgb, var(--pm-accent) 25%, transparent);
+  border-color: color-mix(in srgb, var(--pm-accent) 35%, transparent);
+  box-shadow: none;
+  color: rgb(255 255 255 / 55%);
 }
 
 .c-btn:disabled {
-  opacity: 0.4;
+  opacity: 0.55;
   cursor: not-allowed;
+}
+
+/* ─── Reduced motion ─── */
+@media (prefers-reduced-motion: reduce) {
+  .playlist-manager-modal,
+  .playlist-manager-modal * {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 </style>
