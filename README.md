@@ -2,7 +2,7 @@
 
 A powerful Cider plugin that makes managing your Apple Music playlists effortless with an intuitive inline interface and batch playlist operations.
 
-### This plugin has been updated for ***Cider 4.X!*** Use an old release for 3.X!!
+### This plugin has been updated for ***Cider 4.X!*** Using Cider 3.X? Use a plugin release older than 3.0.0!!
 
 ## Features
 
