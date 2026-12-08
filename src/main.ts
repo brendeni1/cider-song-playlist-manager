@@ -769,6 +769,13 @@ const { plugin, customElementName } = definePluginContext({
     const ADD_BTN_SELECTOR_LEGACY =
       '#lcdplayer-controls-listen > div.item-actions.item-actions-glass > button:nth-child(3)';
 
+    /** True when this Cider renders its now-playing button in the 4.1+ style. Row-level matches don't count. */
+    function hasModernNowPlayingButton(): boolean {
+      return Array.from(document.querySelectorAll(ADD_BTN_SELECTOR_NEW)).some(
+        (el) => !el.closest(TRACK_ROW_SELECTOR)
+      );
+    }
+
     function matchNowPlayingAddButton(target: EventTarget | null): HTMLElement | null {
       if (!(target instanceof Element)) return null;
 
@@ -776,10 +783,10 @@ const { plugin, customElementName } = definePluginContext({
       // Same title also appears on track rows; only the now-playing bar is ours to take over
       if (modern) return modern.closest(TRACK_ROW_SELECTOR) ? null : modern;
 
-      if (!document.querySelector(ADD_BTN_SELECTOR_NEW)) {
-        return target.closest<HTMLElement>(ADD_BTN_SELECTOR_LEGACY);
-      }
-      return null;
+      // Cider < 4.1: the legacy positional button, used only when no 4.1-style
+      // now-playing button exists, so it can't grab the wrong button on 4.1
+      const legacy = target.closest<HTMLElement>(ADD_BTN_SELECTOR_LEGACY);
+      return legacy && !hasModernNowPlayingButton() ? legacy : null;
     }
 
     /** Open the manager for whatever is playing right now. */
@@ -835,6 +842,29 @@ const { plugin, customElementName } = definePluginContext({
         }
       }
 
+      // ── Fallback: musicKitStore (older Cider 4.x, as 2.0.3 shipped against) ──
+      // There the current item is exposed on the store rather than through RPC.
+      if (!songId) {
+        const store = (window as any).CiderApp?.musicKitStore;
+        const player = store?.player;
+        const storeItem =
+          store?.nowPlayingItemMediaItem ||
+          player?.nowPlayingItem ||
+          player?.currentItem ||
+          player?._nowPlayingItem;
+        if (storeItem) {
+          songId    = storeItem.id ||
+                      storeItem.attributes?.playParams?.catalogId ||
+                      storeItem.attributes?.playParams?.id || '';
+          songTitle = songTitle || storeItem.attributes?.name || '';
+          artist    = artist    || storeItem.attributes?.artistName || '';
+          album     = album     || storeItem.attributes?.albumName  || '';
+          const t = storeItem.attributes?.artwork?.url;
+          if (t && !artworkUrl) artworkUrl = t.replace('{w}','300').replace('{h}','300').replace('{f}','jpg').replace('.{f}','.jpg');
+          if (songId) log('Got track from musicKitStore fallback:', { songId, songTitle });
+        }
+      }
+
       // ── Fallback: DOM scrape (AMPMetadataMojave layout) ────────────────
       // Gets title/artist/album from the player UI when the store is empty.
       // Span order in .release-info: span[0] = album, span[1] = artist.
@@ -859,7 +889,7 @@ const { plugin, customElementName } = definePluginContext({
       // Artwork from the player img (blob URL Cider already has loaded)
       if (!artworkUrl) {
         const artworkImg = document.querySelector(
-          '[sfc-name="AMPLCDGlass"] .player-artwork img, .player-artwork img'
+          '[sfc-name="AMPLCDGlass"] .player-artwork img, .player-artwork img, .lcdplayer-info .artwork img'
         ) as HTMLImageElement | null;
         if (artworkImg?.src && !artworkImg.src.includes('data:image/svg')) {
           artworkUrl = artworkImg.src;
