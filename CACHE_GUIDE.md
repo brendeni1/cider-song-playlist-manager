@@ -2,159 +2,83 @@
 
 ## Overview
 
-Version 1.3.0 introduces an intelligent caching system that dramatically improves performance by:
-- **Smart Caching**: Only fetches playlist data when needed
-- **Change Tracking**: Tracks which playlists you've modified and only refreshes those
-- **Configurable Expiration**: Set how long cached data remains valid (default: 5 minutes)
-- **Manual Control**: Enable/disable caching and clear cache manually
+To know which playlists contain a song, the plugin has to read every playlist's tracks. The cache keeps those results so the manager opens quickly, and only re-reads a playlist when it has changed.
 
-## How It Works
+## How it works
 
-### Initial Load
-When you open the playlist manager for the first time:
-1. Fetches all your playlists from Apple Music API
-2. Checks which playlists contain the selected song
-3. Stores this data in the cache with a timestamp
+### Validating with Apple's modified date
 
-### Subsequent Loads
-On future opens:
-1. **Cached Playlists**: Instantly shows results from cache (⚡ indicator)
-2. **Modified Playlists**: Only fetches playlists you've changed
-3. **Expired Cache**: Refreshes playlists whose cache has expired
+Every playlist Apple returns carries a `lastModifiedDate`. When a playlist is cached, that date is stored with it. On the next open:
 
-### After Making Changes
-When you add/remove songs:
-1. Updates the playlists via Apple Music API
-2. Marks those specific playlists as "modified"
-3. Next time you open the manager, only those playlists are refreshed
+1. The playlist list is fetched (one paginated call, needed anyway).
+2. For each playlist, the stored date is compared with the current one.
+3. **Same date**: the cached tracks are reused, for up to 7 days as a safety net.
+4. **Different date**: the playlist was edited somewhere (another device, the phone, another app), so only that playlist is fetched again.
+
+This means edits made outside Cider are picked up automatically, with no need to wait for a timer.
+
+### The expiry setting
+
+"Keep results for" is the fallback for entries with no date to compare. That is mainly a playlist you just edited through the plugin: its cached tracks are updated in place (so the next open is instant), but Apple's date has moved on, so the entry is trusted for the chosen time and re-read after that.
+
+### After you press Done
+
+- Playlists that saved successfully have their cached tracks updated to match, so they don't need refetching.
+- Playlists that failed are left unchanged on screen and marked as "modified", so they are checked again next time. A message lists which ones failed, and pressing Done retries only those.
+
+### Refresh
+
+The refresh button in the playlist manager clears the cache and checks every playlist again. Use it if something looks out of sync.
 
 ## Settings
 
-Access settings via the console:
+Open them from Cider's plugin settings page, or from the console:
+
 ```javascript
 window.openPlaylistSettings()
 ```
 
-### Available Options
+- **Cache playlist contents**: turn caching off to always fetch fresh data.
+- **Keep results for**: 1 minute, 5, 15, 30 minutes, 1 hour, or a custom value up to 1440 minutes (the default is 1 hour).
+- **Clear cache**: removes everything; the next open checks all playlists again.
 
-#### Enable Caching
-Toggle caching on/off. When disabled, always fetches fresh data from Apple Music.
+The stats list cached playlists, how many can't be reused without a recheck ("expired"), playlists waiting to refresh after a failed edit, the stored size, and the age of the oldest result.
 
-#### Cache Expiration
-Choose how long cached data remains valid:
-- 1 minute (for frequently changing playlists)
-- 5 minutes (default, balanced performance)
-- 15 minutes (for stable playlists)
-- 30 minutes (longer sessions)
-- 1 hour (maximum)
-- Custom (set your own duration)
-
-#### Clear Cache
-Manually clear all cached data. Use this if:
-- You've made changes outside the plugin
-- Something seems out of sync
-- You want fresh data for all playlists
-
-### Cache Statistics
-
-The settings page shows:
-- **Cached Playlists**: Total number of playlists in cache
-- **Modified**: Playlists marked for refresh
-- **Expired**: Playlists past their expiration time
-- **Cache Size**: Storage space used
-- **Oldest Cache**: Age of the oldest cached playlist
-
-## Technical Details
+## Technical details
 
 ### Storage
-- Uses browser `localStorage` for persistence
-- Caches persist across Cider restarts
-- Each playlist stores: ID, name, track IDs, last modified date, artwork URL
 
-### Performance Benefits
-Example with 50 playlists:
-- **Without cache**: 50+ API calls, ~5-10 seconds
-- **With cache**: 0-5 API calls (only modified/expired), ~1-2 seconds
-- **Cache hit**: Instant display (< 100ms)
+- Stored in `localStorage` under `playlist-manager-cache-v2`, and kept in memory after the first read so lookups never re-parse it.
+- Track IDs are normalised (library prefix removed, lowercase) and de-duplicated per playlist.
+- If storage fills up, the oldest quarter of the entries is dropped to make room instead of failing silently.
+- The previous format (`playlist-manager-cache`) is deleted on first run, so the first open after upgrading checks every playlist once.
 
-### Smart Batching
-When fetching multiple playlists:
-- Processes in batches of 10 to avoid overwhelming the API
-- Small delays between batches for stability
-- Aborts gracefully if modal is closed
+### Keys
 
-## Best Practices
+- `playlist-manager-cache-v2`: playlist contents
+- `playlist-manager-settings`: user settings
+- `playlist-manager-modified`: playlists that must be fetched again
 
-### Recommended Settings
-- **Casual use**: 5-15 minutes (balances freshness and performance)
-- **Heavy use**: 1-5 minutes (more frequent updates)
-- **Stable playlists**: 30-60 minutes (maximum performance)
+### Structure
 
-### When to Clear Cache
-- After bulk playlist changes outside Cider
-- If you notice playlist contents are incorrect
-- Before important playlist management tasks
-
-### When to Disable Caching
-- Rarely needed, but useful for:
-  - Troubleshooting sync issues
-  - Collaborative playlist editing
-  - Ensuring absolute freshness
-
-## Development
-
-### Cache Keys
-- `playlist-manager-cache`: Main cache storage
-- `playlist-manager-settings`: User settings
-- `playlist-manager-modified`: List of modified playlist IDs
-
-### Cache Structure
 ```typescript
 interface CachedPlaylist {
   id: string;
   name: string;
-  tracks: string[];  // Array of song IDs
-  lastModified: Date;
-  artworkUrl?: string;
-  cachedAt: Date;
+  tracks: string[];        // normalised, de-duplicated song IDs
+  remoteModified?: string; // Apple's lastModifiedDate when this was read
+  cachedAt: number;        // epoch ms
 }
 ```
 
-### Testing
-```javascript
-// Open playlist manager
-window.openPlaylistManager('songId', 'Title', 'Artist')
+### Fetching
 
-// Open settings
-window.openPlaylistSettings()
-
-// Check cache stats (in console)
-const stats = PlaylistCache.getStats()
-console.log(stats)
-```
+Playlists that need a fresh read are fetched 10 at a time, 100 tracks per page, with up to two retries (500 ms, then 1.5 s). A playlist that still fails is shown as "Couldn't check" and is never cached.
 
 ## Troubleshooting
 
-### Cache not working?
-1. Check settings - ensure caching is enabled
-2. Check expiration time - might be too short
-3. Clear cache and try again
+**Wrong playlist contents?** Press Refresh in the manager, or Clear cache in settings.
 
-### Seeing wrong playlist contents?
-1. Clear cache in settings
-2. Try again with fresh data
-3. If persists, disable caching temporarily
+**Not getting any speedup?** Check that caching is enabled. The first open after upgrading (or after Clear cache) is always the slow one.
 
-### Performance still slow?
-1. Reduce cache expiration time
-2. You might have many playlists or large playlists
-3. The initial load will always be slower (building cache)
-
-## Future Enhancements
-
-Possible improvements for future versions:
-- Background cache refresh
-- Selective playlist caching (favorite playlists)
-- Cache preloading on Cider startup
-- Cloud sync for cache across devices
-- Compression for large caches
+**Persistent problems?** Turn caching off to rule it out.

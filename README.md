@@ -105,6 +105,8 @@ By using this plugin, you acknowledge that you do so at your own risk. Always ma
 ## Keyboard Shortcuts
 
 - `ESC` - Close the playlist manager modal
+- `Ctrl`/`Cmd` + `Enter` - Apply your changes (same as **Done**)
+- `Tab` / `Space` - Move between playlists and tick or untick the focused one
 - Click outside modal - Close without saving changes
 
 ## Compatibility
