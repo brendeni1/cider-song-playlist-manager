@@ -10,6 +10,9 @@ import {
 import PlaylistManagerModal from "./components/PlaylistManagerModal.vue";
 import SettingsModal from "./components/SettingsModal.vue";
 import PluginConfig from "./plugin.config";
+import { getApiSettings, hasScope } from "./utils/apiConfig";
+import { getCurrentQueueTrack } from "./utils/ciderApi";
+import { scheduleCacheWarm } from "./utils/warmCache";
 
 /**
  * Initializing a Vue app instance so we can use things like Pinia.
@@ -672,6 +675,9 @@ const { plugin, customElementName } = definePluginContext({
 
     console.log('[PlaylistManager] Loaded');
 
+    // Fill the cache quietly in the background so the first open is quick
+    scheduleCacheWarm();
+
     // ── Inline buttons on track rows ─────────────────────────────────────────
     // This will attempt to inject a button next to the "..." menu on each track
     function addInlineButtons() {
@@ -789,11 +795,57 @@ const { plugin, customElementName } = definePluginContext({
       return legacy && !hasModernNowPlayingButton() ? legacy : null;
     }
 
+    /**
+     * The playing track through Cider's API (the current queue item), or null
+     * when the API isn't set up, lacks the queue permission, or can't answer.
+     */
+    async function nowPlayingFromApi() {
+      const settings = getApiSettings();
+      if (!settings.enabled || !settings.token || !hasScope(settings, 'queue')) return null;
+
+      try {
+        const track = await getCurrentQueueTrack();
+        if (!track) return null;
+
+        const attrs = track.attributes ?? {};
+        const songId = attrs.playParams?.id || attrs.playParams?.catalogId || track.id || '';
+        if (!songId) return null;
+
+        const artworkTemplate: string | undefined = attrs.artwork?.url;
+        return {
+          songId: String(songId),
+          songTitle: String(attrs.name || ''),
+          artist: String(attrs.artistName || ''),
+          album: String(attrs.albumName || ''),
+          artworkUrl: artworkTemplate
+            ? artworkTemplate.replace('{w}', '300').replace('{h}', '300').replace('{f}', 'jpg').replace('.{f}', '.jpg')
+            : '',
+        };
+      } catch (error) {
+        log('Cider API now-playing lookup failed, using Cider internals:', error);
+        return null;
+      }
+    }
+
     /** Open the manager for whatever is playing right now. */
-    function openForNowPlaying() {
+    async function openForNowPlaying() {
       log('Add to Playlist button clicked, getting current track...');
 
-      // ── Primary: CiderApp.RPC.nowPlayingAttributes ──────────────────────
+      // ── Primary: Cider's API (queue item at the current position) ───────
+      const fromApi = await nowPlayingFromApi();
+      if (fromApi) {
+        log('Got track from Cider API:', fromApi);
+        openPlaylistManagerModal(
+          fromApi.songId,
+          fromApi.songTitle,
+          fromApi.artist,
+          fromApi.album,
+          fromApi.artworkUrl
+        );
+        return;
+      }
+
+      // ── Fallback: CiderApp.RPC.nowPlayingAttributes ─────────────────────
       // Cider runs in MKLite-only mode — MusicKit.js is skipped entirely.
       // The musicKitStore is a playlist/library-management store and has
       // no now-playing data. The actual playback state is exposed through
@@ -919,7 +971,7 @@ const { plugin, customElementName } = definePluginContext({
       if (!matchNowPlayingAddButton(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
-      openForNowPlaying();
+      void openForNowPlaying();
     }, true);
 
     // Add CSS for inline buttons

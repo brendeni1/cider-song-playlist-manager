@@ -1,15 +1,16 @@
-<script lang="ts">
-// Module scope: shared by every modal, so window.fetch is only wrapped once
-// Captured from the first v3 GET call — reused for DELETE which v3 doesn't natively support
-let capturedAuthHeaders: Record<string, string> = {};
-let fetchInterceptorInstalled = false;
-let storefront = ''; // looked up once per session
-</script>
-
 <script setup lang="ts">
 import { ref, onMounted, computed } from "vue";
-import { DialogAPI, v3, useMusicKit } from "@ciderapp/pluginkit";
-import { PlaylistCache, normalizeId, type FreshPlaylist } from "../utils/cache";
+import { DialogAPI } from "@ciderapp/pluginkit";
+import { PlaylistCache, normalizeId, extractTrackIds, type FreshPlaylist } from "../utils/cache";
+import {
+  selectBackend,
+  nextBackend,
+  describeWriteFailure,
+  type PlaylistBackend,
+  type TrackRef,
+} from "../utils/backend";
+import { isAmbiguousWrite, sleep } from "../utils/ciderApi";
+import { takeReadStats } from "../utils/limiter";
 
 interface PlaylistCheckState {
   id: string;
@@ -42,69 +43,8 @@ const aborted = ref(false);
 const cacheUsed = ref(false);
 const closing = ref(false); // true while the exit animation plays
 const searchInput = ref<HTMLInputElement | null>(null);
-let musicKitInstance: MusicKit.MusicKitInstance | null = null;
-
-
-function getHeader(headers: HeadersInit | undefined, name: string): string {
-  if (!headers) return '';
-  // Headers instance (has .get method)
-  if (typeof (headers as Headers).get === 'function') {
-    return (headers as Headers).get(name) ?? '';
-  }
-  // Array of [name, value] pairs
-  if (Array.isArray(headers)) {
-    const found = headers.find(([k]) => k.toLowerCase() === name.toLowerCase());
-    return found ? found[1] : '';
-  }
-  // Plain object
-  const obj = headers as Record<string, string>;
-  return obj[name] ?? obj[name.toLowerCase()] ?? '';
-}
-
-function buildAuthHeaders(): Record<string, string> | null {
-  const mk = musicKitInstance as any;
-  if (mk) {
-    const developerToken = mk.developerToken || mk._developerToken || mk.authorizationStatus?.developerToken;
-    const userToken = mk.musicUserToken || mk._musicUserToken || mk.userToken || mk._userToken;
-    if (developerToken && userToken) {
-      return { Authorization: `Bearer ${developerToken}`, 'Music-User-Token': userToken };
-    }
-  }
-  const globalMk = (window as any).MusicKit?.getInstance?.() as any;
-  if (globalMk) {
-    const dt = globalMk.developerToken || globalMk._developerToken;
-    const ut = globalMk.musicUserToken || globalMk._musicUserToken || globalMk.userToken || globalMk._userToken;
-    if (dt && ut) {
-      return { Authorization: `Bearer ${dt}`, 'Music-User-Token': ut };
-    }
-  }
-  return null;
-}
-
-function installFetchInterceptor() {
-  if (fetchInterceptorInstalled) return;
-  fetchInterceptorInstalled = true;
-  const origFetch = window.fetch.bind(window);
-  window.fetch = function(...args: Parameters<typeof fetch>) {
-    const url = typeof args[0] === 'string' ? args[0] : (args[0] as Request)?.url ?? '';
-    if (url.includes('amp-api.music.apple.com')) {
-      const headers = args[1]?.headers;
-      const auth = getHeader(headers, 'Authorization');
-      if (auth && !capturedAuthHeaders['authorization']) {
-        const allHeaders: Record<string, string> = {};
-        if (typeof (headers as Headers).get === 'function') {
-          (headers as Headers).forEach((value, key) => { allHeaders[key] = value; });
-        } else if (Array.isArray(headers)) {
-          headers.forEach(([k, v]: [string, string]) => { allHeaders[k] = v; });
-        } else if (headers) {
-          Object.assign(allHeaders, headers);
-        }
-        capturedAuthHeaders = { ...allHeaders };
-      }
-    }
-    return origFetch(...args);
-  };
-}
+const fallbackNotice = ref(""); // why the Cider API wasn't used, when it was set up but couldn't be
+let backend: PlaylistBackend = selectBackend();
 
 const progress = ref({ done: 0, total: 0 });
 let songSearchIds: string[] = []; // catalog ID plus library ID, if any
@@ -334,12 +274,6 @@ async function applyPalette() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 onMounted(async () => {
-  installFetchInterceptor();
-  try {
-    musicKitInstance = useMusicKit();
-  } catch {
-    musicKitInstance = (window as any).MusicKit?.getInstance?.() ?? null;
-  }
   aborted.value = false;
   // Kick off colour extraction in parallel — doesn't block playlist loading
   applyPalette();
@@ -347,48 +281,6 @@ onMounted(async () => {
   setTimeout(() => searchInput.value?.focus(), 60);
   await loadPlaylists();
 });
-
-/**
- * Find the library ID for a catalog song, via the catalog song's
- * `library` relationship. Returns null if it isn't in the library.
- */
-async function findLibraryId(catalogId: string): Promise<string | null> {
-  try {
-    if (!storefront) {
-      const me = (await v3<any>(`/v1/me/storefront`)).data as any;
-      storefront = (Array.isArray(me) ? me : me?.data)?.[0]?.id || '';
-      if (!storefront) return null;
-    }
-    const body = (await v3<any>(`/v1/catalog/${storefront}/songs/${catalogId}`, { include: 'library' })).data as any;
-    const song = (Array.isArray(body) ? body : body?.data)?.[0];
-    return song?.relationships?.library?.data?.[0]?.id ?? null;
-  } catch (error) {
-    console.warn('[PlaylistManager] Library lookup failed:', error);
-    return null;
-  }
-}
-
-/**
- * Fetch all pages of library playlists (handles libraries with 100+ playlists).
- */
-async function fetchAllPlaylists(): Promise<any[]> {
-  const all: any[] = [];
-  let offset = 0;
-  const limit = 100;
-
-  while (true) {
-    if (aborted.value) break;
-    const response = await v3<any>(`/v1/me/library/playlists`, { limit, offset });
-    const page = Array.isArray(response.data)
-      ? response.data
-      : response.data?.data || [];
-    all.push(...page);
-    if (page.length < limit) break;
-    offset += limit;
-  }
-
-  return all;
-}
 
 /**
  * Run up to `concurrency` async tasks at a time.
@@ -413,15 +305,37 @@ async function withConcurrency<T>(
 async function loadPlaylists() {
   try {
     loading.value = true;
+    const startedAt = performance.now();
+    takeReadStats(); // start counting requests from zero
     playlists.value = [];
     progress.value = { done: 0, total: 0 };
+    // Picked again on every load, so Refresh retries the API after a fallback
+    backend = selectBackend();
+    fallbackNotice.value = "";
     const settings = PlaylistCache.getSettings();
     
     // Both requests are independent, so run them together
-    const [libraryId, userPlaylists] = await Promise.all([
-      props.songId.startsWith('i.') ? null : findLibraryId(props.songId),
-      fetchAllPlaylists(),
-    ]);
+    const fetchBoth = (b: PlaylistBackend) =>
+      Promise.all([
+        props.songId.startsWith('i.') ? null : b.findLibraryId(props.songId),
+        b.listPlaylists(() => aborted.value),
+      ]);
+    let loaded: [string | null, any[]];
+    for (;;) {
+      try {
+        loaded = await fetchBoth(backend);
+        break;
+      } catch (error) {
+        // Direct reads give way to API reads, which give way to the built-in method
+        const next = nextBackend(backend, error);
+        if (!next) throw error;
+        console.warn('[PlaylistManager] Reading playlists failed, trying another way:', error);
+        fallbackNotice.value = next.notice;
+        backend = next.backend;
+      }
+    }
+    const [libraryId, userPlaylists] = loaded;
+    const listedAt = performance.now();
     const searchIds = libraryId ? [props.songId, libraryId] : [props.songId];
     songSearchIds = searchIds;
     
@@ -473,7 +387,9 @@ async function loadPlaylists() {
 
     const fresh: FreshPlaylist[] = [];
     const failedIds: string[] = [];
-    await withConcurrency(unchecked, 10, async (row) => {
+
+    // Matches the read limiters, which cap the requests actually in flight
+    await withConcurrency(unchecked, 12, async (row) => {
       const result = await checkSongInPlaylistWithCache(row.id, row.name, row.remoteModified, searchIds);
       if (result) {
         fresh.push(result.cached);
@@ -496,7 +412,19 @@ async function loadPlaylists() {
     }
     
     if (!aborted.value) {
-      console.log(`[PlaylistManager] Checked ${playlists.value.length} playlists (${cacheHits} cached, ${failedIds.length} failed)`);
+      const done = performance.now();
+      const reads = takeReadStats();
+      const wall = done - listedAt;
+      console.log(
+        `[PlaylistManager] Checked ${playlists.value.length} playlists (${cacheHits} cached, ${failedIds.length} failed) via ${backend.kind}, ${backend.readsVia} reads: ` +
+          `playlist list ${Math.round(listedAt - startedAt)} ms, track checks ${Math.round(wall)} ms`
+      );
+      if (backend.kind === 'api' && reads.requests > 0) {
+        console.log(
+          `[PlaylistManager] ${reads.requests} requests, ${Math.round(reads.ms / reads.requests)} ms each on average, ` +
+            `about ${(reads.ms / Math.max(1, done - startedAt)).toFixed(1)} running at once`
+        );
+      }
     }
   } catch (error) {
     console.error("Error loading playlists:", error);
@@ -529,13 +457,6 @@ function trackMatchesSearchIds(track: any, searchIds: string[]): boolean {
   );
 }
 
-function extractTrackIds(track: any): string[] {
-  // Same IDs the live matcher checks, so cached and live results agree
-  const p = track.attributes?.playParams;
-  const ids = [track.id, p?.id, p?.catalogId, p?.reportingId, p?.globalId, track.attributes?.isrc];
-  return [...new Set(ids.filter(Boolean).map(String))];
-}
-
 async function checkSongInPlaylistWithCache(
   playlistId: string,
   playlistName: string,
@@ -543,7 +464,7 @@ async function checkSongInPlaylistWithCache(
   searchIds: string[]
 ): Promise<{ found: boolean; cached: FreshPlaylist } | null> {
   try {
-    const tracks = await fetchTracks(playlistId);
+    const tracks = await backend.listTracks(playlistId);
     return {
       found: tracks.some((track) => trackMatchesSearchIds(track, searchIds)),
       cached: {
@@ -556,34 +477,6 @@ async function checkSongInPlaylistWithCache(
   } catch (error) {
     console.error(`Error checking playlist ${playlistId}:`, error);
     return null; // never cache a failed check
-  }
-}
-
-// Empty playlists answer 404, which is a real result rather than a failure
-function isNotFound(error: any): boolean {
-  return String(error?.status ?? error?.response?.status) === '404' ||
-    /\b404\b|not found/i.test(String(error?.message ?? error?.title ?? error));
-}
-
-/** All tracks in a playlist. Retries twice, then throws. */
-async function fetchTracks(playlistId: string): Promise<any[]> {
-  const all: any[] = [];
-  for (let offset = 0; ; offset += 100) {
-    let page: any[] | undefined;
-    for (let attempt = 0; !page; attempt++) {
-      try {
-        const response = await v3<any>(`/v1/me/library/playlists/${playlistId}/tracks`, { limit: 100, offset });
-        const body = response.data as any; // pluginkit's types omit `errors`
-        if (body?.errors?.length) throw body.errors[0];
-        page = Array.isArray(body) ? body : body?.data || [];
-      } catch (error) {
-        if (isNotFound(error)) return all;
-        if (attempt === 2) throw error;
-        await new Promise((r) => setTimeout(r, 500 * 3 ** attempt));
-      }
-    }
-    all.push(...page);
-    if (page.length < 100) return all;
   }
 }
 
@@ -622,6 +515,7 @@ async function applyChanges() {
     const adds = changes.filter((p) => p.isInPlaylist);
     const removes = changes.filter((p) => !p.isInPlaylist);
     const failed: PlaylistCheckState[] = [];
+    const failureReasons = new Map<string, string>();
 
     // Settles one playlist on its own, so one failure can't hide what the others did
     const attempt = async (playlist: PlaylistCheckState, work: () => Promise<void>) => {
@@ -631,16 +525,33 @@ async function applyChanges() {
       } catch (error) {
         console.error(`[PlaylistManager] Failed to update "${playlist.name}":`, error);
         failed.push(playlist);
+        const reason = describeWriteFailure(error);
+        if (reason) failureReasons.set(playlist.id, reason);
+      }
+    };
+
+    // Adds are not safe to repeat blindly: if Cider timed out, the write may
+    // still have landed, and adding again would put the song in twice. So after
+    // a timeout, look at the playlist before deciding it failed.
+    const addTo = async (playlist: PlaylistCheckState, ref: TrackRef) => {
+      try {
+        await backend.addTrack(playlist.id, ref);
+      } catch (error) {
+        if (!isAmbiguousWrite(error)) throw error;
+        await sleep(4000);
+        const tracks = await backend.listTracks(playlist.id);
+        if (!tracks.some((track) => trackMatchesSearchIds(track, [...songSearchIds, ref.id]))) throw error;
+        console.warn(`[PlaylistManager] Add to "${playlist.name}" timed out but the song is there, counting it as saved`);
       }
     };
 
     // ── Resolve the canonical add-ID before any concurrent work ──────────────
-    // If we let each concurrent addSongToPlaylist call its own findLibraryId,
-    // they all race: the song isn't in the library yet, every call gets null,
+    // If each concurrent add did its own library lookup, they would all race:
+    // the song isn't in the library yet, every call gets null,
     // every call uses type "songs", and Apple Music adds it to the library
     // once per playlist — causing duplicates.
     let addId = String(props.songId);
-    let addType = "songs";
+    let addType: TrackRef["type"] = "songs";
     let pendingAdds = adds;
     let sequentialAdds = false;
 
@@ -648,7 +559,7 @@ async function applyChanges() {
       if (addId.startsWith("i.")) {
         addType = "library-songs";
       } else {
-        const libraryId = await findLibraryId(addId);
+        const libraryId = await backend.findLibraryId(addId);
         if (libraryId) {
           addId = libraryId;
           addType = "library-songs";
@@ -663,13 +574,13 @@ async function applyChanges() {
           console.log(`[PlaylistManager] Song not yet in library; adding to first playlist alone to avoid duplicate imports`);
           const [first, ...rest] = adds;
           pendingAdds = rest;
-          await attempt(first, () => addSongToPlaylist(first.id, addId, addType));
+          await attempt(first, () => addTo(first, { id: addId, type: addType }));
 
           let imported: string | null = null;
           if (!failed.includes(first)) {
             // Give Apple Music a moment to register the import, then re-resolve
             await new Promise((r) => setTimeout(r, 600));
-            imported = await findLibraryId(addId);
+            imported = await backend.findLibraryId(addId);
           }
           if (imported) {
             addId = imported;
@@ -686,7 +597,7 @@ async function applyChanges() {
     }
 
     const addOne = (p: PlaylistCheckState) =>
-      attempt(p, () => addSongToPlaylist(p.id, addId, addType));
+      attempt(p, () => addTo(p, { id: addId, type: addType }));
     const removeOne = (p: PlaylistCheckState) =>
       attempt(p, () => removeSongFromPlaylist(p.id));
 
@@ -718,7 +629,10 @@ async function applyChanges() {
       // A failed call may have half-applied, so check these again next time
       PlaylistCache.markPlaylistsModified(failed.map((p) => p.id));
       processing.value = false;
-      const names = failed.slice(0, 5).map((p) => `"${p.name}"`).join(", ");
+      const names = failed
+        .slice(0, 5)
+        .map((p) => (failureReasons.has(p.id) ? `"${p.name}" (${failureReasons.get(p.id)})` : `"${p.name}"`))
+        .join(", ");
       DialogAPI.createAlert(
         `Couldn't update ${failed.length} playlist${failed.length === 1 ? "" : "s"}: ${names}${failed.length > 5 ? ", …" : ""}. ` +
         `Everything else was saved. Press Done to try again.`
@@ -738,69 +652,28 @@ function applyShortcut() {
   if (hasChanges.value && !processing.value) applyChanges();
 }
 
-// resolvedId and resolvedType are pre-computed by applyChanges to avoid the
-// race condition where concurrent calls each do their own findLibraryId lookup
-// before the song has been added to the library, causing it to be added N times.
-async function addSongToPlaylist(playlistId: string, resolvedId: string, resolvedType: string) {
-  try {
-    const store = (window as any).CiderApp?.musicKitStore;
-    if (!store?.addToPlaylist) {
-      throw new Error("musicKitStore.addToPlaylist not available");
-    }
-
-    await store.addToPlaylist(playlistId, [{ id: resolvedId, type: resolvedType }]);
-    console.log(`[PlaylistManager] Added ${resolvedId} (${resolvedType}) to ${playlistId}`);
-  } catch (error) {
-    console.error(`Error adding song to playlist ${playlistId}:`, error);
-    throw error;
-  }
-}
-
+// Removes every copy of the song from a playlist. The playlist is read first because
+// removal is by library id, and the same song can sit in a playlist under more than one.
 async function removeSongFromPlaylist(playlistId: string) {
   try {
-    const allTracks = await fetchTracks(playlistId);
+    const allTracks = await backend.listTracks(playlistId);
 
-    // Find the matching track (exact IDs only)
-    const foundIndex = allTracks.findIndex((track: any) =>
-      trackMatchesSearchIds(track, songSearchIds)
-    );
+    // Every track matching the song (exact IDs only)
+    const ids = [
+      ...new Set(
+        allTracks
+          .filter((track: any) => trackMatchesSearchIds(track, songSearchIds))
+          .map((track: any) => String(track.id || track.attributes?.playParams?.id || ""))
+          .filter(Boolean)
+      ),
+    ];
 
-    if (foundIndex === -1) {
+    if (ids.length === 0) {
       console.warn(`[PlaylistManager] Track not found in ${playlistId}`);
       return;
     }
 
-    const trackToRemove = allTracks[foundIndex];
-    const libraryId = String(
-      trackToRemove.id ||
-      trackToRemove.attributes?.playParams?.id ||
-      ""
-    );
-
-    if (!libraryId) {
-      throw new Error(`Could not determine library ID for track at index ${foundIndex}`);
-    }
-
-    // v3 can't send a DELETE, so this goes straight to Apple's API with the
-    // auth headers taken from MusicKit or captured off Cider's own requests
-    const authHeaders = buildAuthHeaders()
-      ?? (Object.keys(capturedAuthHeaders).length > 0 ? capturedAuthHeaders : null);
-
-    if (!authHeaders) throw new Error('Could not obtain auth headers for DELETE request');
-
-    const deleteUrl = `https://amp-api.music.apple.com/v1/me/library/playlists/${playlistId}/tracks?ids[library-songs]=${encodeURIComponent(libraryId)}&mode=all`;
-
-    const response = await fetch(deleteUrl, {
-      method: "DELETE",
-      headers: { ...authHeaders },
-    });
-
-    if (!response.ok && response.status !== 204) {
-      const body = await response.text().catch(() => '');
-      throw new Error(`DELETE /tracks failed: HTTP ${response.status} — ${body}`);
-    }
-
-    console.log(`[PlaylistManager] Removed ${libraryId} from ${playlistId}`);
+    await backend.removeTracks(playlistId, ids);
   } catch (error) {
     console.error(`Error removing song from playlist ${playlistId}:`, error);
     throw error;
@@ -892,6 +765,10 @@ function refreshPlaylists() {
             ⚡
           </div>
         </div>
+      </div>
+
+      <div v-if="fallbackNotice" class="api-notice" :title="fallbackNotice">
+        Cider API unavailable, using the built-in method. {{ fallbackNotice }}
       </div>
 
       <div v-if="loading" class="loading-container">
@@ -1600,6 +1477,22 @@ function refreshPlaylists() {
 .failed-note {
   font-size: 11px;
   opacity: 0.6;
+}
+
+/* ─── Cider API fallback notice ─── */
+.api-notice {
+  flex-shrink: 0;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  background: rgb(255 214 10 / 12%);
+  box-shadow: inset 0 0 0 1px rgb(255 214 10 / 25%);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* ─── Empty state ─── */

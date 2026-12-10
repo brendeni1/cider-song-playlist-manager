@@ -18,6 +18,7 @@ export interface CachedPlaylist {
   tracks: string[]; // normalised, de-duplicated song IDs
   remoteModified?: string; // Apple's lastModifiedDate when this was read
   cachedAt: number; // epoch ms
+  editedAt?: number; // when we last changed it, until Apple's new date is picked up
 }
 
 /** What callers hand in; the cache stamps `cachedAt` itself. */
@@ -26,6 +27,8 @@ export type FreshPlaylist = Omit<CachedPlaylist, 'cachedAt'>;
 export interface CacheSettings {
   enabled: boolean;
   expirationMinutes: number;
+  /** Fill the cache in the background shortly after Cider starts, so the first open is quick. */
+  warmOnStartup: boolean;
 }
 
 const CACHE_KEY = 'playlist-manager-cache-v2';
@@ -36,16 +39,26 @@ const MODIFIED_PLAYLISTS_KEY = 'playlist-manager-modified';
 // An entry whose remote date still matches is trusted this long, in case a
 // playlist ever changes without its date moving
 const VERIFIED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// How close Apple's modified date must be to our own edit to count as that edit
+const OWN_EDIT_WINDOW_MS = 2 * 60 * 1000;
 
 /** Strip the library prefix (i.) and normalise case, so every ID form compares equal. */
 export function normalizeId(id: string): string {
   return id.replace(/^i\./, '').toLowerCase().trim();
 }
 
+/** Every ID a track can be matched by, so cached and live results agree. */
+export function extractTrackIds(track: any): string[] {
+  const p = track.attributes?.playParams;
+  const ids = [track.id, p?.id, p?.catalogId, p?.reportingId, p?.globalId, track.attributes?.isrc];
+  return [...new Set(ids.filter(Boolean).map(String))];
+}
+
 export class PlaylistCache {
   private static defaultSettings: CacheSettings = {
     enabled: true,
     expirationMinutes: 60,
+    warmOnStartup: true,
   };
 
   private static settings: CacheSettings | null = null;
@@ -91,7 +104,20 @@ export class PlaylistCache {
     if (this.getModifiedSet().has(playlistId)) return null; // edited since it was cached
 
     const entry = this.load().get(playlistId);
-    if (!entry || !this.isFresh(entry, settings, remoteModified)) return null;
+    if (!entry) return null;
+
+    // The first look after our own edit: if Apple's date is from that edit, the
+    // patched copy matches it. A later date means it was changed somewhere else.
+    if (entry.editedAt && remoteModified) {
+      const sinceEdit = Date.parse(remoteModified) - entry.editedAt;
+      if (sinceEdit > OWN_EDIT_WINDOW_MS) return null;
+      if (sinceEdit >= -OWN_EDIT_WINDOW_MS) {
+        entry.remoteModified = remoteModified;
+        delete entry.editedAt;
+        this.persist();
+      }
+    }
+    if (!this.isFresh(entry, settings, remoteModified)) return null;
 
     let set = this.sets.get(playlistId);
     if (!set) {
@@ -129,14 +155,23 @@ export class PlaylistCache {
       });
       this.sets.delete(playlist.id);
     }
+
+    // A full fresh read settles any doubt about these playlists
+    const modified = this.getModifiedSet();
+    let unmarked = false;
+    for (const playlist of playlists) {
+      if (modified.delete(playlist.id)) unmarked = true;
+    }
+    if (unmarked) this.saveModified();
+
     this.persist();
   }
 
   /**
    * Reflect our own add/remove in the cache, so the next open doesn't have to
    * refetch the playlist. Apple's modified date moves on after an edit, so the
-   * stored one is dropped and the entry falls back to the expiry setting until
-   * it is next read in full.
+   * stored one is dropped and the edit time kept, for `lookup` to match the new
+   * date against.
    */
   static applyLocalChanges(
     changes: { id: string; add?: string[]; remove?: string[] }[]
@@ -155,6 +190,7 @@ export class PlaylistCache {
       entry.tracks = [...tracks];
       delete entry.remoteModified;
       entry.cachedAt = now; // the entry was current when the modal opened, and now includes our edit
+      entry.editedAt = now;
       this.sets.delete(change.id);
       touched = true;
     }
