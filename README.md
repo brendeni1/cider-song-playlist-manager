@@ -74,11 +74,11 @@ Playlists are read directly from Apple Music (long ones in parallel), and cached
 
 1. Download the latest release from the [Releases page](https://github.com/brendeni1/cider-song-playlist-manager/releases)
 2. Open Cider and navigate to ... (top-left of window) → Settings → Extensions → Plugins
-3. Click the "Maintenence" dropdown and select "Open AppData Folder"
+3. Click the "Maintenance" dropdown and select "Open AppData Folder"
 4. In the opened folder, navigate to `plugins`
 5. Drop the `brendeni1.song-playlist-manager` folder (extracted from the `.zip` you downloaded from the [Releases page](https://github.com/brendeni1/cider-song-playlist-manager/releases)) into the `plugins` directory
-6. Back in Cider, click the "..." again and select "Refresh Plugins List", and then enable the plugin when it pops up.
-7. Enjoy your enhanced playlist management!
+6. Back in Cider, click the "..." again, go back to `Extensions → Plugins → Maintenance`, select "Refresh extensions", and then enable the plugin when it pops up.
+7. Enjoy your enhanced playlist management! You may need to restart Cider if there are any bugs.
 
 ## Known Issues
 
