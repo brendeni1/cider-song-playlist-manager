@@ -40,6 +40,25 @@ function norm(text: string | undefined): string {
 /** A release's name without the " - Single" / " - EP" Apple tacks on, which pages often leave off. */
 const releaseName = (text: string | undefined) => norm(String(text ?? '').replace(/\s+-\s+(single|ep)$/i, ''));
 
+/**
+ * A release's name with a trailing edition tag dropped ("(Remastered)", "[Deluxe]", "- Deluxe Edition"), so
+ * "Heaven or Las Vegas (Remastered)" and a page that shows just "Heaven or Las Vegas" compare equal.
+ */
+const coreName = (text: string | undefined) =>
+  norm(
+    String(text ?? '')
+      .replace(/\s+-\s+(single|ep)$/i, '')
+      .replace(/\s*[([][^)\]]*[)\]]\s*$/, '')
+      .replace(/\s+-\s+[^-]*\b(?:remaster\w*|deluxe|edition|expanded|anniversary)\b[^-]*$/i, '')
+  );
+
+/** One search hit as a short line, for the log when nothing matched. */
+const describeHit = (item: any) => {
+  const a = item?.attributes ?? {};
+  const detail = a.trackCount ? `${a.trackCount} tracks` : a.albumName ? `on ${a.albumName}` : '';
+  return `${a.name} \u2014 ${a.artistName}${detail ? ` (${detail})` : ''}`;
+};
+
 /** One artist name contains the other, so "Noah Kahan" matches "Noah Kahan & Post Malone". */
 function sameArtist(found: string | undefined, wanted: string | undefined): boolean {
   const a = norm(found);
@@ -114,27 +133,41 @@ export async function findCatalogSong(want: {
     `${want.title} ${want.album || ''}`,
     want.title,
   ]);
+  const seen: string[] = [];
   for (const term of terms) {
-    const song = pickSong(await search(term, 'songs'), want);
+    const results = await search(term, 'songs');
+    const song = pickSong(results, want);
     if (song) return song;
+    seen.push(...results.map(describeHit));
   }
+  console.warn('[PlaylistManager] No catalog song matched', { want, searched: terms, candidates: [...new Set(seen)].slice(0, 15) });
   return null;
 }
 
-function pickAlbum(results: any[], want: { title: string; artist?: string; trackCount?: number }): CatalogAlbum | null {
+function pickAlbum(
+  results: any[],
+  want: { title: string; subtitle?: string; artist?: string; trackCount?: number }
+): CatalogAlbum | null {
   const title = releaseName(want.title);
+  // Cider's header shows "Remastered" under the title of "Title (Remastered)", so the two are put back together
+  const full = want.subtitle ? releaseName(`${want.title} (${want.subtitle})`) : title;
+  const core = coreName(want.title);
   let best: { score: number; item: any } | null = null;
 
   for (const item of results) {
     const attrs = item?.attributes;
-    if (!attrs || item.id == null || releaseName(attrs.name) !== title) continue;
+    if (!attrs || item.id == null) continue;
+
+    // The same title, give or take an edition tag. The exact name (with the subtitle) ranks above it.
+    const exactName = releaseName(attrs.name) === full;
+    if (!exactName && releaseName(attrs.name) !== title && coreName(attrs.name) !== core) continue;
 
     const countMatch = !!want.trackCount && attrs.trackCount === want.trackCount;
     const artistMatch = sameArtist(attrs.artistName, want.artist);
     if (!countMatch && !artistMatch) continue;
 
-    // The track count tells the standard edition from the deluxe one
-    const score = (countMatch ? 3 : 0) + (artistMatch ? 2 : 0);
+    // The track count tells the standard edition from the deluxe one, and the full name the remaster from the original
+    const score = (exactName ? 4 : 0) + (countMatch ? 3 : 0) + (artistMatch ? 2 : 0);
     if (!best || score > best.score) best = { score, item };
   }
 
@@ -152,15 +185,21 @@ function pickAlbum(results: any[], want: { title: string; artist?: string; track
 /** The catalog album a page header stands for. */
 export async function findCatalogAlbum(want: {
   title: string;
+  /** What the header shows under the title, such as "Remastered" or "Deluxe Edition". */
+  subtitle?: string;
   artist?: string;
   trackCount?: number;
 }): Promise<CatalogAlbum | null> {
   if (!norm(want.title)) return null;
 
   const terms = unique([`${want.title} ${want.artist ?? ''}`, want.title]);
+  const seen: string[] = [];
   for (const term of terms) {
-    const album = pickAlbum(await search(term, 'albums'), want);
+    const results = await search(term, 'albums');
+    const album = pickAlbum(results, want);
     if (album) return album;
+    seen.push(...results.map(describeHit));
   }
+  console.warn('[PlaylistManager] No catalog album matched', { want, searched: terms, candidates: [...new Set(seen)].slice(0, 15) });
   return null;
 }

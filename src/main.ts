@@ -660,8 +660,28 @@ const { plugin, customElementName } = definePluginContext({
 
     interface AlbumHeader {
       title: string;
+      subtitle: string;
       artist: string;
       trackCount: number;
+    }
+
+    /**
+     * The line Cider shows under an album's title when it splits one off ("Remastered" for
+     * "Title (Remastered)"). It tells that edition from the original, so the lookup uses it too.
+     */
+    function headerSubtitle(header: Element, title: string): string {
+      const details = header.querySelector<HTMLElement>('.album-details') ?? (header as HTMLElement);
+      const lines: string[] = [];
+      for (const child of Array.from(details.children) as HTMLElement[]) {
+        // Everything above the artist chips is the title block
+        if (child.matches('.artist-chips') || child.querySelector('.artist-chips')) break;
+        lines.push(...(child.innerText ?? '').split(/\n+/));
+      }
+      return lines
+        .map((line) => line.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').trim())
+        .filter((line) => line && line.toLowerCase() !== title.toLowerCase())
+        .join(' ')
+        .slice(0, 60);
     }
 
     /** What an album page's header shows of its album, or null when the click wasn't in one. */
@@ -671,6 +691,7 @@ const { plugin, customElementName } = definePluginContext({
 
       const title = queryText(header, ['.title-text', '.album-title']);
       if (!title) return null;
+      const subtitle = headerSubtitle(header, title);
       const artist = queryText(header, ['.artist-chips .chip-name', '.artist-chip .chip-name', '.album-artist']);
 
       // The track count tells the standard edition from the deluxe one ("21 tracks")
@@ -682,7 +703,7 @@ const { plugin, customElementName } = definePluginContext({
           break;
         }
       }
-      return { title, artist, trackCount };
+      return { title, subtitle, artist, trackCount };
     }
 
     /** Opens the manager for an album found by name, or says why it couldn't be. */
