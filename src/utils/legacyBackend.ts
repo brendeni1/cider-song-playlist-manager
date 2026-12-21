@@ -200,14 +200,47 @@ async function findLibraryIdDirect(catalogId: string): Promise<string | null> {
   }
 }
 
+/** All songs of an album: a library album (id starting "l.") or a catalog one. */
+async function fetchAlbumTracks(albumId: string): Promise<any[]> {
+  if (/^l\./i.test(albumId)) {
+    return fetchAll(`/v1/me/library/albums/${albumId}/tracks`, { emptyOnNotFound: true });
+  }
+  if (!storefront) {
+    const me = (await v3<any>(`/v1/me/storefront`)).data as any;
+    storefront = (Array.isArray(me) ? me : me?.data)?.[0]?.id || '';
+    if (!storefront) throw new Error("Couldn't work out your Apple Music storefront.");
+  }
+  return fetchAll(`/v1/catalog/${storefront}/albums/${albumId}/tracks`);
+}
+
+/**
+ * Songs or albums in the catalog matching a search, best match first. Used to
+ * find the ID of something Cider's page shows by name but gives no ID for.
+ */
+async function searchCatalogDirect(term: string, type: 'songs' | 'albums', limit = 25): Promise<any[]> {
+  if (!storefront) {
+    const me = (await v3<any>(`/v1/me/storefront`)).data as any;
+    storefront = (Array.isArray(me) ? me : me?.data)?.[0]?.id || '';
+    if (!storefront) throw new Error("Couldn't work out your Apple Music storefront.");
+  }
+  const body = (await v3<any>(`/v1/catalog/${storefront}/search`, { term, types: type, limit })).data as any;
+  if (body?.errors?.length) throw body.errors[0];
+  return (body?.results ?? body?.data?.results)?.[type]?.data ?? [];
+}
+
 /**
  * Reads straight from Apple Music through this window. Unlike the full legacy
  * backend it wraps nothing in Cider, so it can be paired with API edits.
  */
-export const legacyReads: Pick<PlaylistBackend, 'findLibraryId' | 'listPlaylists' | 'listTracks'> = {
+export const legacyReads: Pick<
+  PlaylistBackend,
+  'findLibraryId' | 'listPlaylists' | 'listTracks' | 'listAlbumTracks' | 'searchCatalog'
+> = {
   findLibraryId: findLibraryIdDirect,
   listPlaylists: fetchAllPlaylists,
   listTracks: fetchTracks,
+  listAlbumTracks: fetchAlbumTracks,
+  searchCatalog: searchCatalogDirect,
 };
 
 let instance: PlaylistBackend | null = null;
@@ -225,6 +258,20 @@ export function getLegacyBackend(): PlaylistBackend {
 
     listPlaylists: fetchAllPlaylists,
     listTracks: fetchTracks,
+    listAlbumTracks: fetchAlbumTracks,
+    searchCatalog: searchCatalogDirect,
+
+    async addTracks(playlistId: string, tracks: TrackRef[]) {
+      const store = (window as any).CiderApp?.musicKitStore;
+      if (!store?.addToPlaylist) {
+        throw new Error('musicKitStore.addToPlaylist not available');
+      }
+      for (let start = 0; start < tracks.length; start += PAGE) {
+        const chunk = tracks.slice(start, start + PAGE);
+        await store.addToPlaylist(playlistId, chunk.map((track) => ({ id: track.id, type: track.type })));
+      }
+      console.log(`[PlaylistManager] Added ${tracks.length} songs to ${playlistId}`);
+    },
 
     async addTrack(playlistId: string, track: TrackRef) {
       const store = (window as any).CiderApp?.musicKitStore;

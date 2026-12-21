@@ -18,6 +18,10 @@ Add or remove songs from multiple playlists at once with a clean, checkbox-based
 
 ![Playlist Management Modal](images/playlist-modal.png)
 
+### Duplicate Warning
+
+If a playlist already has the song, or has it from another release (the single and the album, say), you're asked before a second copy is added. **Skip duplicates** is the default choice; **Add anyway** adds another copy, and **Cancel** adds nothing.
+
 ### 🔍 Smart Playlist Search
 
 Quickly find the playlists you're looking for with built-in search functionality.
@@ -38,11 +42,11 @@ Right-click on any song to access the playlist manager directly from the context
 
 ### 🎵 Track Detection
 
-Works across common views - playlists and albums.
+Works across common views - playlists, albums and artist pages.
 
 ![Multi-View Support](images/multi-view.png)
 
-> Note: This plugin currently does not work in search results or on artist pages, just in albums, your library and playlists.
+> Note: The hover "+" button appears on playlist and album rows. On artist pages and in search results, use the right-click menu (or a song's "..." button) and choose **Add to Playlist**.
 
 ## Installation
 
@@ -56,8 +60,8 @@ Works across common views - playlists and albums.
 
 ## Known Issues
 
-### Search Results & Album Pages
-- **Adding tracks from search results and artist pages**: This plugin currently does not work with artist pages and search results. Anyone with more knowhow (I made this with Sonnet 4.5 and didn't feel like learning the languages sorry 😜) can feel free to make a PR.
+### Search Results, Artist Pages & Album Pages
+- **Adding tracks from search results and artist pages**: These work through the right-click menu (or a song's "..." button), not the hover "+" button. If Cider changes its page layout the plugin may not recognise a song there; if so, please open an issue. Anyone with more knowhow (I made this with Sonnet 4.5 and didn't feel like learning the languages sorry 😜) can feel free to make a PR.
 - **Album view limitations**: While the button appears on album pages, track identification may occasionally fail for certain albums. If you encounter issues, try adding the song from a playlist view instead.
 
 ## Disclaimer

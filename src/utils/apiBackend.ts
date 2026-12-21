@@ -14,6 +14,7 @@ import { Limiter, timedRead } from './limiter';
 
 const PAGE_SIZE = 100; // Apple's cap for library pages
 const REMOVE_CHUNK = 500; // most ids DELETE /tracks takes at once
+const ADD_CHUNK = 100; // songs sent in one add, so a long album is a few writes rather than one huge one
 const WRITE_CONCURRENCY = 2; // writes are rate limited, so don't pile them up
 const READ_CONCURRENCY = 12; // reads in flight at once, across every playlist, page and open modal
 const WRITE_TIMEOUT_MS = 135_000; // Cider gives a write 120 s before it answers 504
@@ -130,9 +131,33 @@ function write<T>(task: () => Promise<T>, idempotent: boolean): Promise<T> {
   return writes.run(() => withRetry(task, { attempts: 4, retryOn: (error) => retryable.includes(error.code) }));
 }
 
+let storefront = ''; // looked up once per session
+
+async function getStorefront(): Promise<string> {
+  if (!storefront) {
+    const body = (await read<any>('/amapi/raw/v1/me/storefront')).data;
+    storefront = (Array.isArray(body) ? body : body?.data)?.[0]?.id || '';
+    if (!storefront) throw new Error("Couldn't work out your Apple Music storefront.");
+  }
+  return storefront;
+}
+
 export const apiBackend: PlaylistBackend = {
   kind: 'api',
   readsVia: 'cider-api',
+
+  async listAlbumTracks(albumId) {
+    if (/^l\./i.test(albumId)) {
+      return readPages(`/amapi/raw/v1/me/library/albums/${enc(albumId)}/tracks`, { emptyOnNotFound: true });
+    }
+    return readPages(`/amapi/raw/v1/catalog/${enc(await getStorefront())}/albums/${enc(albumId)}/tracks`);
+  },
+
+  async searchCatalog(term, type, limit = 25) {
+    const store = await getStorefront();
+    const body = (await read<any>(`/amapi/raw/v1/catalog/${enc(store)}/search`, { term, types: type, limit })).data;
+    return (body?.results ?? body?.data?.results)?.[type]?.data ?? [];
+  },
 
   async findLibraryId(catalogId) {
     try {
@@ -171,6 +196,26 @@ export const apiBackend: PlaylistBackend = {
       false
     );
     console.log(`[PlaylistManager] Added ${track.id} (${track.type}) to ${playlistId}; restore point ${data?.snapshotAt}`);
+  },
+
+  async addTracks(playlistId: string, tracks: TrackRef[]) {
+    for (let start = 0; start < tracks.length; start += ADD_CHUNK) {
+      const chunk = tracks.slice(start, start + ADD_CHUNK);
+      const { data } = await write(
+        () =>
+          callApi<{ added: number; trackCount: number; snapshotAt: string }>(`/playlists/${enc(playlistId)}/tracks`, {
+            method: 'POST',
+            body: {
+              tracks: chunk.map((track) => ({ id: track.id, type: track.type })),
+              // Required by the API for catalog songs, which Apple imports into the library
+              ...(chunk.some((track) => track.type === 'songs') ? { allowLibraryImport: true } : {}),
+            },
+            timeoutMs: WRITE_TIMEOUT_MS,
+          }),
+        false
+      );
+      console.log(`[PlaylistManager] Added ${chunk.length} songs to ${playlistId}; restore point ${data?.snapshotAt}`);
+    }
   },
 
   async removeTracks(playlistId: string, trackIds: string[]) {

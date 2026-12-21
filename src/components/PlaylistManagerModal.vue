@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from "vue";
-import { DialogAPI } from "@ciderapp/pluginkit";
+import {
+  showDuplicatesDialog,
+  showOtherReleaseDialog,
+  showError,
+  type DialogTheme,
+  type DuplicateEntry,
+} from "../utils/dialogs";
 import { PlaylistCache, normalizeId, extractTrackIds, type FreshPlaylist } from "../utils/cache";
 import {
   selectBackend,
@@ -22,6 +28,8 @@ interface PlaylistCheckState {
   pulse?: boolean; // true briefly after a toggle, drives the click animation
   failed?: boolean; // check failed, so membership is unknown
   remoteModified?: string; // Apple's modified date when the row was read, kept with the cache
+  partial?: number; // album mode: how many of the album's songs the playlist already has
+  locked?: boolean; // album mode: has every song already, so there is nothing to add
 }
 
 const props = defineProps<{
@@ -30,6 +38,8 @@ const props = defineProps<{
   songArtist: string;
   songAlbum?: string;
   songArtwork?: string;
+  /** Set to add a whole album instead of one song; the song props then describe the album. */
+  albumId?: string;
   onClose?: () => void;
 }>();
 
@@ -48,6 +58,62 @@ let backend: PlaylistBackend = selectBackend();
 
 const progress = ref({ done: 0, total: 0 });
 let songSearchIds: string[] = []; // catalog ID plus library ID, if any
+
+// ── Album mode ───────────────────────────────────────────────────────────────
+// Opened on an album, the manager adds all of its songs (it never removes any).
+const isAlbum = !!props.albumId;
+
+interface AlbumSong {
+  keys: string[]; // every ID the song can be matched by
+  title: string;
+  artist: string;
+  album: string;
+  ref: TrackRef;
+}
+let albumSongs: AlbumSong[] = [];
+const albumTotal = ref(0);
+// Filled from the album's songs when whatever opened the manager couldn't say
+const albumInfo = ref({ title: "", artist: "", artwork: "" });
+
+const shownTitle = computed(() => props.songTitle || albumInfo.value.title);
+const shownArtist = computed(() => props.songArtist || albumInfo.value.artist);
+const shownArtwork = computed(() => props.songArtwork || albumInfo.value.artwork);
+const shownSubtitle = computed(() => {
+  if (!isAlbum) return props.songAlbum ?? "";
+  return albumTotal.value ? `${albumTotal.value} song${albumTotal.value === 1 ? "" : "s"}` : "";
+});
+
+function toAlbumSongs(tracks: any[]): AlbumSong[] {
+  const songs: AlbumSong[] = [];
+  for (const track of tracks) {
+    if (track?.id == null) continue;
+    const id = String(track.id);
+    const type = track.type ?? (id.startsWith("i.") ? "library-songs" : "songs");
+    if (type !== "songs" && type !== "library-songs") continue; // music videos and the like
+    const params = track.attributes?.playParams;
+    songs.push({
+      keys: [...new Set([id, params?.id, params?.catalogId].filter(Boolean).map(String))],
+      title: String(track.attributes?.name ?? ""),
+      artist: String(track.attributes?.artistName ?? ""),
+      album: String(track.attributes?.albumName ?? ""),
+      ref: { id, type },
+    });
+  }
+  return songs;
+}
+
+/** How many of the wanted songs a playlist (given as its set of normalised IDs) already has. */
+function countPresent(ids: Set<string>): number {
+  if (isAlbum) return albumSongs.filter((song) => song.keys.some((key) => ids.has(normalizeId(key)))).length;
+  return songSearchIds.some((id) => ids.has(normalizeId(id))) ? 1 : 0;
+}
+
+function applyPresence(row: PlaylistCheckState, present: number) {
+  const full = present >= (isAlbum ? albumSongs.length : 1);
+  row.isInPlaylist = row.originalState = full;
+  row.partial = isAlbum && present > 0 && !full ? present : undefined;
+  row.locked = isAlbum && full;
+}
 
 const filteredPlaylists = computed(() => {
   let filtered = playlists.value;
@@ -266,9 +332,17 @@ const paletteStyle = computed(() =>
     : {}
 );
 
+// Carries the artwork colours into dialogs, which are drawn outside this modal
+const dialogTheme = computed<DialogTheme | undefined>(() =>
+  palette.value
+    ? { accent: palette.value.accent, tint: palette.value.tint, onAccent: palette.value.onAccent }
+    : undefined
+);
+
 async function applyPalette() {
-  if (!props.songArtwork) return;
-  const result = await extractPalette(props.songArtwork);
+  const artwork = shownArtwork.value;
+  if (!artwork) return;
+  const result = await extractPalette(artwork);
   if (result && !closing.value) palette.value = result;
 }
 // ─────────────────────────────────────────────────────────────────────────────
@@ -317,10 +391,11 @@ async function loadPlaylists() {
     // Both requests are independent, so run them together
     const fetchBoth = (b: PlaylistBackend) =>
       Promise.all([
-        props.songId.startsWith('i.') ? null : b.findLibraryId(props.songId),
+        isAlbum || props.songId.startsWith('i.') ? null : b.findLibraryId(props.songId),
+        isAlbum ? b.listAlbumTracks(props.albumId!) : null,
         b.listPlaylists(() => aborted.value),
       ]);
-    let loaded: [string | null, any[]];
+    let loaded: [string | null, any[] | null, any[]];
     for (;;) {
       try {
         loaded = await fetchBoth(backend);
@@ -334,10 +409,26 @@ async function loadPlaylists() {
         backend = next.backend;
       }
     }
-    const [libraryId, userPlaylists] = loaded;
+    const [libraryId, albumTracks, userPlaylists] = loaded;
     const listedAt = performance.now();
-    const searchIds = libraryId ? [props.songId, libraryId] : [props.songId];
+    const searchIds = isAlbum ? [] : libraryId ? [props.songId, libraryId] : [props.songId];
     songSearchIds = searchIds;
+
+    if (isAlbum) {
+      albumSongs = toAlbumSongs(albumTracks ?? []);
+      if (albumSongs.length === 0) throw new Error("This album has no songs to add.");
+      albumTotal.value = albumSongs.length;
+      const first = albumTracks?.[0]?.attributes;
+      albumInfo.value = {
+        title: String(first?.albumName ?? ""),
+        artist: String(first?.artistName ?? ""),
+        artwork: String(first?.artwork?.url ?? "")
+          .replace("{w}", "300")
+          .replace("{h}", "300")
+          .replace("{f}", "jpg"),
+      };
+      if (!palette.value) void applyPalette();
+    }
     
     if (aborted.value) return;
 
@@ -360,18 +451,18 @@ async function loadPlaylists() {
     const unchecked: PlaylistCheckState[] = [];
     const rows: PlaylistCheckState[] = sortedPlaylists.map((playlist: any) => {
       const remoteModified: string | undefined = playlist.attributes?.lastModifiedDate;
-      let cached: boolean | null = null;
+      let present: number | null = null;
       if (settings.enabled) {
         // Reused only while Apple's modified date still matches the stored one
         const known = PlaylistCache.lookup(playlist.id, remoteModified);
-        if (known) cached = searchIds.some((id) => known.has(normalizeId(id)));
+        if (known) present = countPresent(known);
       }
-      if (cached !== null) cacheHits++;
+      if (present !== null) cacheHits++;
       const row: PlaylistCheckState = {
         id: playlist.id,
         name: playlist.attributes?.name || "Untitled Playlist",
-        isInPlaylist: cached === true,
-        originalState: cached === true,
+        isInPlaylist: false,
+        originalState: false,
         remoteModified,
         lastModified: new Date(playlist.attributes?.lastModifiedDate),
         artworkUrl: playlist.attributes?.artwork?.url
@@ -379,7 +470,8 @@ async function loadPlaylists() {
           ?.replace("{h}", "60")
           ?.replace("{f}", "jpg"),
       };
-      if (cached === null) unchecked.push(row);
+      if (present === null) unchecked.push(row);
+      else applyPresence(row, present);
       return row;
     });
     cacheUsed.value = cacheHits > 0;
@@ -393,15 +485,16 @@ async function loadPlaylists() {
       const result = await checkSongInPlaylistWithCache(row.id, row.name, row.remoteModified, searchIds);
       if (result) {
         fresh.push(result.cached);
-        row.isInPlaylist = row.originalState = result.found;
+        applyPresence(row, countPresent(new Set(result.cached.tracks.map(normalizeId))));
       } else {
         row.failed = true;
         failedIds.push(row.id);
       }
       progress.value.done++;
     });
-    // Playlists containing the song first; rows are already in date order
-    playlists.value = rows.sort((a, b) => Number(b.isInPlaylist) - Number(a.isInPlaylist));
+    // Playlists with every song first, then partial ones; rows are already in date order
+    const rank = (row: PlaylistCheckState) => (row.isInPlaylist ? 2 : row.partial ? 1 : 0);
+    playlists.value = rows.sort((a, b) => rank(b) - rank(a));
 
     if (fresh.length > 0 && settings.enabled) PlaylistCache.updatePlaylists(fresh);
 
@@ -428,8 +521,13 @@ async function loadPlaylists() {
     }
   } catch (error) {
     console.error("Error loading playlists:", error);
-    DialogAPI.createAlert(
-      "Error loading playlists. Please make sure you are signed in to Apple Music."
+    void showError(
+      isAlbum ? "Couldn't load this album" : "Couldn't load your playlists",
+      isAlbum
+        ? "Couldn't read the album's songs or your playlists. Make sure you're signed in to Apple Music, then press Refresh."
+        : "Make sure you're signed in to Apple Music, then press Refresh.",
+      undefined,
+      dialogTheme.value
     );
   } finally {
     loading.value = false;
@@ -481,6 +579,7 @@ async function checkSongInPlaylistWithCache(
 }
 
 function togglePlaylist(playlist: PlaylistCheckState) {
+  if (playlist.locked) return;
   playlist.isInPlaylist = !playlist.isInPlaylist;
   // Drives the pop / ripple animation on the row and checkbox
   playlist.pulse = true;
@@ -492,11 +591,101 @@ function togglePlaylist(playlist: PlaylistCheckState) {
 // Row clicks go through the real checkbox so a native `change` event fires,
 // which is what Cider's UI sounds listen for (switch-on / switch-off)
 function onRowClick(event: MouseEvent, playlist: PlaylistCheckState) {
+  if (playlist.locked) return;
   const input = (event.currentTarget as HTMLElement | null)?.querySelector<HTMLInputElement>(
     'input[type="checkbox"]'
   );
   if (input) input.click(); // its own click handler calls togglePlaylist
   else togglePlaylist(playlist);
+}
+
+/** Lowercase, accents and punctuation dropped, so "Don’t Stop" and "dont stop" compare equal. */
+function normalizeText(text: string | undefined): string {
+  return (text ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+/** The songs this manager is adding: every song of the album, or just the one song. */
+function wantedSongs(): AlbumSong[] {
+  if (isAlbum) return albumSongs;
+  const libraryId = songSearchIds.find((id) => id !== props.songId);
+  return [
+    {
+      keys: [...new Set([props.songId, ...songSearchIds])],
+      title: props.songTitle,
+      artist: props.songArtist,
+      album: props.songAlbum ?? "",
+      ref: { id: libraryId ?? props.songId, type: libraryId || props.songId.startsWith("i.") ? "library-songs" : "songs" },
+    },
+  ];
+}
+
+/** What a playlist held when Done was pressed, set against the songs about to go into it. */
+interface PlaylistScan {
+  trackCount: number;
+  /** Wanted songs the playlist already has: the same ID, or the same title, artist and album. */
+  exact: AlbumSong[];
+  /** Wanted songs it has as another release (the single instead of the album, say). */
+  other: { song: AlbumSong; album: string }[];
+}
+
+/** The songs one playlist is about to receive. */
+interface AddPlan {
+  playlist: PlaylistCheckState;
+  songs: AlbumSong[];
+}
+
+const nameKey = (title: string | undefined, artist: string | undefined) =>
+  `${normalizeText(title)}|${normalizeText(artist)}`;
+
+/**
+ * Reads each target playlist as it is right now and finds the songs it already
+ * has. Same ID means an exact copy. Same title and artist under another ID means
+ * another release, which isn't ticked (the IDs differ), so adding would quietly
+ * put the song in twice. A playlist that can't be read is left out, so a failed
+ * check never stands in the way of the add.
+ */
+async function scanTargets(targets: PlaylistCheckState[], wanted: AlbumSong[]): Promise<Map<string, PlaylistScan>> {
+  const scans = new Map<string, PlaylistScan>();
+  // Without a real title and artist there is nothing reliable to compare by name
+  const byName = new Map<string, AlbumSong>();
+  for (const song of wanted) {
+    if (!normalizeText(song.title) || !normalizeText(song.artist)) continue;
+    if (song.title === "Unknown Song" || song.artist === "Unknown Artist") continue;
+    byName.set(nameKey(song.title, song.artist), song);
+  }
+
+  await withConcurrency(targets, 6, async (playlist) => {
+    try {
+      const tracks = await backend.listTracks(playlist.id);
+      const ids = new Set(tracks.flatMap(extractTrackIds).map(normalizeId));
+      const exact = new Set(wanted.filter((song) => song.keys.some((key) => ids.has(normalizeId(key)))));
+      const other = new Map<AlbumSong, string>();
+
+      for (const track of tracks) {
+        const song = byName.get(nameKey(track.attributes?.name, track.attributes?.artistName));
+        if (!song || exact.has(song) || other.has(song)) continue;
+        const album = String(track.attributes?.albumName ?? "");
+        // Same album as well: it is the same release, only listed under another ID
+        if (song.album && normalizeText(album) === normalizeText(song.album)) exact.add(song);
+        else other.set(song, album);
+      }
+      for (const song of exact) other.delete(song);
+
+      scans.set(playlist.id, {
+        trackCount: tracks.length,
+        exact: [...exact],
+        other: [...other].map(([song, album]) => ({ song, album })),
+      });
+    } catch (error) {
+      console.warn(`[PlaylistManager] Couldn't check "${playlist.name}" for duplicates:`, error);
+    }
+  });
+  return scans;
 }
 
 async function applyChanges() {
@@ -512,8 +701,96 @@ async function applyChanges() {
       (p) => p.isInPlaylist !== p.originalState
     );
 
-    const adds = changes.filter((p) => p.isInPlaylist);
-    const removes = changes.filter((p) => !p.isInPlaylist);
+    // Album mode only ever adds: a playlist that has every song can't be unticked
+    const removes = isAlbum ? [] : changes.filter((p) => !p.isInPlaylist);
+
+    const wanted = wantedSongs();
+    // What each playlist is about to receive. Choices in the dialogs below trim this.
+    let plans: AddPlan[] = changes
+      .filter((p) => p.isInPlaylist)
+      .map((playlist) => ({ playlist, songs: [...wanted] }));
+    const scans = new Map<string, PlaylistScan>();
+
+    // The target playlists are read as they are now, because they may already
+    // hold what is being added. Each kind of duplicate gets its own dialog,
+    // and cancelling at either leaves everything as it was.
+    if (plans.length > 0) {
+      const found = await scanTargets(plans.map((plan) => plan.playlist), wanted);
+      if (aborted.value) return;
+      for (const [id, scan] of found) scans.set(id, scan);
+
+      const subject = isAlbum ? shownTitle.value || "this album" : props.songTitle;
+      const kind = isAlbum ? "album" : "song";
+      const plural = (count: number) => `${count} song${count === 1 ? "" : "s"}`;
+      // What the dialogs show about the song or album being added
+      const subjectCard = {
+        subjectDetail: [shownArtist.value, shownSubtitle.value].filter(Boolean).join(" \u00b7 "),
+        subjectArtwork: shownArtwork.value,
+      };
+
+      // 1. The same songs, already there: Cancel, Add anyway, or Skip duplicates
+      const exactPlans = plans.filter((plan) => scans.get(plan.playlist.id)?.exact.length);
+      if (exactPlans.length > 0) {
+        const entries: DuplicateEntry[] = exactPlans.map((plan) => ({
+          playlist: plan.playlist.name,
+          detail: isAlbum ? `${scans.get(plan.playlist.id)!.exact.length} of ${plural(wanted.length)}` : undefined,
+          artwork: plan.playlist.artworkUrl,
+        }));
+        const choice = await showDuplicatesDialog({ subject, kind, ...subjectCard, entries, theme: dialogTheme.value });
+        if (aborted.value) return;
+        if (choice === "cancel") {
+          processing.value = false;
+          return;
+        }
+        if (choice === "skip") {
+          for (const plan of exactPlans) {
+            const copies = new Set(scans.get(plan.playlist.id)!.exact);
+            plan.songs = plan.songs.filter((song) => !copies.has(song));
+          }
+        }
+      }
+
+      // 2. The same songs as another release: same three choices
+      const otherPlans = plans.filter((plan) =>
+        scans.get(plan.playlist.id)?.other.some((entry) => plan.songs.includes(entry.song))
+      );
+      if (otherPlans.length > 0) {
+        const entries: DuplicateEntry[] = otherPlans.map((plan) => {
+          const others = scans.get(plan.playlist.id)!.other.filter((entry) => plan.songs.includes(entry.song));
+          return {
+            playlist: plan.playlist.name,
+            detail: isAlbum
+              ? `${plural(others.length)} as another release`
+              : others[0].album
+                ? `On \u201c${others[0].album}\u201d`
+                : undefined,
+            artwork: plan.playlist.artworkUrl,
+          };
+        });
+        const choice = await showOtherReleaseDialog({ subject, kind, ...subjectCard, entries, theme: dialogTheme.value });
+        if (aborted.value) return;
+        if (choice === "cancel") {
+          processing.value = false;
+          return;
+        }
+        if (choice === "skip") {
+          for (const plan of otherPlans) {
+            const copies = new Set(scans.get(plan.playlist.id)!.other.map((entry) => entry.song));
+            plan.songs = plan.songs.filter((song) => !copies.has(song));
+          }
+        }
+      }
+
+      // A playlist with nothing left to add goes back to how it was, so nothing looks pending
+      for (const plan of plans) {
+        if (plan.songs.length === 0) plan.playlist.isInPlaylist = plan.playlist.originalState;
+      }
+      plans = plans.filter((plan) => plan.songs.length > 0);
+      if (plans.length === 0 && removes.length === 0) {
+        closeModal();
+        return;
+      }
+    }
     const failed: PlaylistCheckState[] = [];
     const failureReasons = new Map<string, string>();
 
@@ -531,111 +808,118 @@ async function applyChanges() {
     };
 
     // Adds are not safe to repeat blindly: if Cider timed out, the write may
-    // still have landed, and adding again would put the song in twice. So after
+    // still have landed, and adding again would put the songs in twice. So after
     // a timeout, look at the playlist before deciding it failed.
-    const addTo = async (playlist: PlaylistCheckState, ref: TrackRef) => {
+    const addSongs = async (playlist: PlaylistCheckState, songs: AlbumSong[]) => {
+      const refs = songs.map(refOf);
       try {
-        await backend.addTrack(playlist.id, ref);
+        if (refs.length === 1) await backend.addTrack(playlist.id, refs[0]);
+        else await backend.addTracks(playlist.id, refs);
       } catch (error) {
         if (!isAmbiguousWrite(error)) throw error;
         await sleep(4000);
         const tracks = await backend.listTracks(playlist.id);
-        if (!tracks.some((track) => trackMatchesSearchIds(track, [...songSearchIds, ref.id]))) throw error;
-        console.warn(`[PlaylistManager] Add to "${playlist.name}" timed out but the song is there, counting it as saved`);
+        const before = scans.get(playlist.id)?.trackCount;
+        // With the count from before the add, new entries prove it landed (a song may
+        // have been there already, on purpose). Without it, look for the songs themselves.
+        const landed =
+          before !== undefined
+            ? tracks.length >= before + refs.length
+            : songs.every((song) =>
+                tracks.some((track) => trackMatchesSearchIds(track, [...song.keys, ...refs.map((ref) => ref.id)]))
+              );
+        if (!landed) throw error;
+        console.warn(`[PlaylistManager] Add to "${playlist.name}" timed out but the songs are there, counting it as saved`);
       }
     };
 
-    // ── Resolve the canonical add-ID before any concurrent work ──────────────
-    // If each concurrent add did its own library lookup, they would all race:
-    // the song isn't in the library yet, every call gets null,
-    // every call uses type "songs", and Apple Music adds it to the library
-    // once per playlist — causing duplicates.
-    let addId = String(props.songId);
-    let addType: TrackRef["type"] = "songs";
-    let pendingAdds = adds;
-    let sequentialAdds = false;
+    // ── Resolve the library ID of every song before any concurrent work ──────────────
+    // A song that isn't in the library yet gets imported by whichever playlist it
+    // is added to first. If playlists did that at the same time, each would
+    // import its own copy and the library would end up with duplicates. So the
+    // library IDs are looked up first, and playlists that still need an import
+    // go one at a time, each followed by a fresh look-up, until none are left.
+    const libraryIds = new Map<AlbumSong, string>();
+    for (const song of wanted) if (song.ref.type === "library-songs") libraryIds.set(song, song.ref.id);
 
-    if (adds.length > 0) {
-      if (addId.startsWith("i.")) {
-        addType = "library-songs";
-      } else {
-        const libraryId = await backend.findLibraryId(addId);
-        if (libraryId) {
-          addId = libraryId;
-          addType = "library-songs";
-          console.log(`[PlaylistManager] Song already in library as ${libraryId}, using library-songs type`);
-        } else if (adds.length > 1) {
-          // Song is not yet in the library. We MUST NOT add it concurrently as
-          // type "songs" — each concurrent call would trigger its own library
-          // import and create duplicate entries. Instead:
-          //   1. Add to the first playlist on its own (this imports it).
-          //   2. Re-resolve the library ID now that it exists.
-          //   3. Add to the remaining playlists concurrently as "library-songs".
-          console.log(`[PlaylistManager] Song not yet in library; adding to first playlist alone to avoid duplicate imports`);
-          const [first, ...rest] = adds;
-          pendingAdds = rest;
-          await attempt(first, () => addTo(first, { id: addId, type: addType }));
+    const refOf = (song: AlbumSong): TrackRef =>
+      libraryIds.has(song)
+        ? { id: libraryIds.get(song)!, type: "library-songs" }
+        : { id: song.ref.id, type: "songs" };
+    const needsImport = (plan: AddPlan) => plan.songs.some((song) => !libraryIds.has(song));
 
-          let imported: string | null = null;
-          if (!failed.includes(first)) {
-            // Give Apple Music a moment to register the import, then re-resolve
-            await new Promise((r) => setTimeout(r, 600));
-            imported = await backend.findLibraryId(addId);
-          }
-          if (imported) {
-            addId = imported;
-            addType = "library-songs";
-            console.log(`[PlaylistManager] Song now in library as ${imported}, using library-songs for remaining adds`);
-          } else {
-            // No stable library ID, so add one at a time to stay safe
-            console.warn(`[PlaylistManager] Library ID not found after initial add; adding remaining playlists sequentially`);
-            sequentialAdds = true;
-          }
+    const lookUpLibraryIds = async (songs: AlbumSong[]) => {
+      const missing = [...new Set(songs)].filter((song) => !libraryIds.has(song));
+      await withConcurrency(missing, 6, async (song) => {
+        const libraryId = await backend.findLibraryId(song.ref.id);
+        if (libraryId) libraryIds.set(song, libraryId);
+      });
+    };
+
+    const addPlan = (plan: AddPlan) =>
+      attempt(plan.playlist, async () => {
+        await addSongs(plan.playlist, plan.songs);
+        if (isAlbum) {
+          // It has the album now, so it is done, like a playlist that had it all along
+          plan.playlist.locked = true;
+          plan.playlist.partial = undefined;
         }
-        // Only one add — no race possible, proceed normally below
-      }
-    }
-
-    const addOne = (p: PlaylistCheckState) =>
-      attempt(p, () => addTo(p, { id: addId, type: addType }));
+      });
     const removeOne = (p: PlaylistCheckState) =>
       attempt(p, () => removeSongFromPlaylist(p.id));
 
-    // Adds and removes run side by side, sharing the pre-resolved ID
-    await Promise.all([
-      (async () => {
-        if (sequentialAdds) {
-          for (const playlist of pendingAdds) await addOne(playlist);
-        } else {
-          await Promise.all(pendingAdds.map(addOne));
+    const runAdds = async () => {
+      if (plans.length === 0) return;
+      await lookUpLibraryIds(plans.flatMap((plan) => plan.songs));
+
+      let queue = [...plans];
+      while (queue.length > 0) {
+        const importing = queue.filter(needsImport);
+        // One playlist importing is safe alongside the rest, which only use IDs that exist
+        const batch = importing.length > 1 ? [importing[0], ...queue.filter((plan) => !needsImport(plan))] : queue;
+        queue = queue.filter((plan) => !batch.includes(plan));
+        if (importing.length > 1) {
+          console.log(`[PlaylistManager] Songs not yet in the library; importing through "${importing[0].playlist.name}" first to avoid duplicate imports`);
         }
-      })(),
-      Promise.all(removes.map(removeOne)),
-    ]);
+        await Promise.all(batch.map(addPlan));
+
+        if (queue.length > 0 && batch.some(needsImport)) {
+          // Give Apple Music a moment to register the import, then look the IDs up again
+          await sleep(600);
+          await lookUpLibraryIds(queue.flatMap((plan) => plan.songs));
+        }
+      }
+    };
+
+    // Adds and removes run side by side
+    await Promise.all([runAdds(), Promise.all(removes.map(removeOne))]);
 
     // What each saved playlist now holds is known exactly, so patch the cache
     // instead of making the next open fetch those playlists again
-    PlaylistCache.applyLocalChanges(
-      changes
-        .filter((p) => !failed.includes(p))
-        .map((p) =>
-          p.isInPlaylist
-            ? { id: p.id, add: [props.songId, addId] }
-            : { id: p.id, remove: songSearchIds }
-        )
-    );
+    PlaylistCache.applyLocalChanges([
+      ...plans
+        .filter((plan) => !failed.includes(plan.playlist))
+        .map((plan) => ({
+          id: plan.playlist.id,
+          add: plan.songs.flatMap((song) => [...song.keys, libraryIds.get(song) ?? ""]).filter(Boolean),
+        })),
+      ...removes.filter((p) => !failed.includes(p)).map((p) => ({ id: p.id, remove: songSearchIds })),
+    ]);
 
     if (failed.length > 0) {
       // A failed call may have half-applied, so check these again next time
       PlaylistCache.markPlaylistsModified(failed.map((p) => p.id));
       processing.value = false;
-      const names = failed
-        .slice(0, 5)
-        .map((p) => (failureReasons.has(p.id) ? `"${p.name}" (${failureReasons.get(p.id)})` : `"${p.name}"`))
-        .join(", ");
-      DialogAPI.createAlert(
-        `Couldn't update ${failed.length} playlist${failed.length === 1 ? "" : "s"}: ${names}${failed.length > 5 ? ", …" : ""}. ` +
-        `Everything else was saved. Press Done to try again.`
+      const items = failed
+        .slice(0, 8)
+        .map((p) => (failureReasons.has(p.id) ? `${p.name} (${failureReasons.get(p.id)})` : p.name));
+      const more = failed.length - items.length;
+      if (more > 0) items.push(`…and ${more} more`);
+      void showError(
+        `Couldn't update ${failed.length} playlist${failed.length === 1 ? "" : "s"}`,
+        "Everything else was saved. Press Done to try again.",
+        items,
+        dialogTheme.value
       );
       return;
     }
@@ -643,7 +927,12 @@ async function applyChanges() {
     closeModal();
   } catch (error) {
     console.error("Error applying changes:", error);
-    DialogAPI.createAlert("Failed to update playlists. Please try again.");
+    void showError(
+      "Couldn't update your playlists",
+      "Something went wrong while saving. Please try again.",
+      undefined,
+      dialogTheme.value
+    );
     processing.value = false;
   }
 }
@@ -722,20 +1011,20 @@ function refreshPlaylists() {
     <div class="modal-bg-sheen" aria-hidden="true" />
 
     <cider-modal-title-bar
-      title="Manage Playlists"
+      :title="isAlbum ? 'Add Album to Playlists' : 'Manage Playlists'"
       :back-btn="false"
       @close-pressed="closeModal"
     />
 
     <div class="modal-body">
       <div class="song-info">
-        <div class="song-artwork" v-if="songArtwork">
-          <img :src="songArtwork" :alt="songTitle" />
+        <div class="song-artwork" v-if="shownArtwork">
+          <img :src="shownArtwork" :alt="shownTitle" />
         </div>
         <div class="song-details">
-          <div class="song-title">{{ songTitle }}</div>
-          <div class="song-artist">{{ songArtist }}</div>
-          <div class="song-album" v-if="songAlbum">{{ songAlbum }}</div>
+          <div class="song-title">{{ shownTitle }}</div>
+          <div class="song-artist">{{ shownArtist }}</div>
+          <div class="song-album" v-if="shownSubtitle">{{ shownSubtitle }}</div>
         </div>
       </div>
 
@@ -785,6 +1074,7 @@ function refreshPlaylists() {
           :class="{
             changed: playlist.isInPlaylist !== playlist.originalState,
             'in-playlist': playlist.isInPlaylist,
+            locked: playlist.locked,
             pulse: playlist.pulse,
           }"
           :style="{ '--i': Math.min(index, 16) }"
@@ -804,9 +1094,17 @@ function refreshPlaylists() {
           <div class="playlist-info">
             <div class="playlist-name">{{ playlist.name }}</div>
             <div v-if="playlist.failed" class="failed-note">Couldn't check</div>
+            <div v-else-if="playlist.locked" class="row-note">Has every song</div>
+            <div v-else-if="playlist.partial" class="row-note">
+              Has {{ playlist.partial }} of {{ albumTotal }} songs
+            </div>
           </div>
 
-          <label class="checkbox-container">
+          <span v-if="playlist.locked" class="complete-badge" role="img" aria-label="Has every song">
+            <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4.5 9.5l3 3 6-6.5" /></svg>
+          </span>
+
+          <label v-else class="checkbox-container">
             <input
               type="checkbox"
               role="switch"
@@ -1473,10 +1771,45 @@ function refreshPlaylists() {
   animation: checkPop 0.42s var(--pm-spring);
 }
 
-/* ─── Failed check ─── */
-.failed-note {
+/* ─── Failed check / album progress notes ─── */
+.failed-note,
+.row-note {
   font-size: 11px;
   opacity: 0.6;
+}
+
+/* Album mode: the playlist already has every song, so there is nothing to add */
+.playlist-item.locked,
+.playlist-item.locked:hover {
+  cursor: default;
+  transform: none;
+}
+
+/* Has every song: a finished state, not a control, so it's a round badge rather than a dimmed checkbox */
+.playlist-item.locked:hover {
+  background: color-mix(in srgb, var(--pm-accent) 10%, rgb(255 255 255 / 4%));
+}
+
+.complete-badge {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: var(--pm-accent);
+  background: color-mix(in srgb, var(--pm-accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pm-accent) 38%, transparent);
+}
+
+.complete-badge svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 /* ─── Cider API fallback notice ─── */

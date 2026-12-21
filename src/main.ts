@@ -4,7 +4,6 @@ import { createPinia } from "pinia";
 import {
   definePluginContext,
   addMediaItemContextMenuEntry,
-  DialogAPI,
   createModal,
 } from "@ciderapp/pluginkit";
 import PlaylistManagerModal from "./components/PlaylistManagerModal.vue";
@@ -13,6 +12,13 @@ import PluginConfig from "./plugin.config";
 import { getApiSettings, hasScope } from "./utils/apiConfig";
 import { getCurrentQueueTrack } from "./utils/ciderApi";
 import { scheduleCacheWarm } from "./utils/warmCache";
+import { showError, showToast, type ToastHandle } from "./utils/dialogs";
+import {
+  findCatalogAlbum,
+  findCatalogSong,
+  type CatalogAlbum,
+  type CatalogSong,
+} from "./utils/lookup";
 
 /**
  * Initializing a Vue app instance so we can use things like Pinia.
@@ -86,30 +92,37 @@ const { plugin, customElementName } = definePluginContext({
       if (DEBUG) console.log('[PlaylistManager]', ...args);
     };
 
-    // Anything that looks like a song row in one of Cider's views
-    const TRACK_ROW_SELECTOR = '.ri-list-item, .library-song-item, [data-item-id]';
+    // Anything that looks like a song row or card in one of Cider's views
+    const TRACK_ROW_SELECTOR =
+      '.ri-list-item, .library-song-item, .c-listitem-short, .album-track, [data-item-id], ' +
+      '[sfc-name="ListItemShort"], [sfc-name="ListItem"], [sfc-name="MediaItem"]';
 
-    // Row types the context menu can start from, most specific first
+    // Row types the context menu can start from
     const MEDIA_ROW_SELECTORS = [
       '.ri-list-item',         // Playlist/Library list view
       '.library-song-item',    // Library browser
       '[data-item-id]',        // Any item with data attributes
       '.c-listitem-short',     // Search and Artist page
+      '[sfc-name="ListItemShort"]',
+      '[sfc-name="ListItem"]',
+      '[sfc-name="MediaItem"]', // Album, playlist and artist cards
       '.track-item',
       '.song-item',
       '[data-media-item]',
       '.media-item',
       '.album-track',          // Album view tracks
     ];
+    const MEDIA_ROW_SELECTOR = MEDIA_ROW_SELECTORS.join(', ');
 
     /**
      * Helper function to parse album names that may contain " - EP", " - Single", etc.
-     * Takes everything except the last segment after " - " if it's a known suffix
+     * Takes everything except the last segment after " - " if it's a known suffix.
+     * Artist pages and search results also tack the year on ("Mt. Joy · 2017"), which is dropped.
      */
     function parseAlbumName(fullText: string): string {
       if (!fullText) return '';
 
-      const text = fullText.trim();
+      const text = fullText.trim().replace(/\s*[·•‧∙]\s*\d{4}$/, '');
       const knownSuffixes = ['EP', 'Single', 'Album', 'Deluxe', 'Remastered', 'Live', 'Acoustic'];
 
       // Check if it contains " - "
@@ -256,20 +269,41 @@ const { plugin, customElementName } = definePluginContext({
       };
     }
 
+    /**
+     * The media item behind a row or card, read out of Cider's Vue data. Production
+     * builds of Vue keep less on the element than dev builds, so props, the public
+     * proxy and the setup state are all tried.
+     */
+    function mediaItemFromVue(element: Element): any | null {
+      const el = element as any;
+      const instance = el.__vueParentComponent ?? el._vnode?.component ?? el.__vnode?.component;
+      const sources = [instance?.props, instance?.proxy, instance?.setupState, instance?.ctx, instance?.data, el.__vue__];
+      for (const source of sources) {
+        if (!source || typeof source !== 'object') continue;
+        for (const key of ['item', 'mediaItem', 'track', 'song', 'data']) {
+          let value: any;
+          try {
+            value = source[key];
+          } catch {
+            continue;
+          }
+          if (value && typeof value === 'object' && (value.id != null || value.attributes)) return value;
+        }
+      }
+      return null;
+    }
+
     /** The song ID of a row, looking inside Cider's Vue data when there is no data-item-id. */
     function resolveRowSongId(element: HTMLElement): string {
       if (element.dataset.itemId) return element.dataset.itemId;
       log('No data-item-id found, checking alternative sources...');
 
-      const vueData =
-        (element as any).__vueParentComponent?.ctx ||
-        (element as any).__vue__ ||
-        (element as any)._vnode?.component?.ctx;
-      if (vueData?.item) {
+      const vueItem = mediaItemFromVue(element);
+      if (vueItem) {
         const id =
-          vueData.item.id ||
-          vueData.item.attributes?.playParams?.catalogId ||
-          vueData.item.attributes?.playParams?.id;
+          vueItem.id ||
+          vueItem.attributes?.playParams?.catalogId ||
+          vueItem.attributes?.playParams?.id;
         if (id) return String(id);
       }
 
@@ -289,12 +323,9 @@ const { plugin, customElementName } = definePluginContext({
       return '';
     }
 
+    /** The row or card the menu was opened on: the nearest match, so a song inside a container with its own data-item-id still finds the song. */
     function findMediaRow(from: HTMLElement): HTMLElement | null {
-      for (const selector of MEDIA_ROW_SELECTORS) {
-        const row = from.closest<HTMLElement>(selector);
-        if (row) return row;
-      }
-      return null;
+      return from.closest<HTMLElement>(MEDIA_ROW_SELECTOR);
     }
 
     /** Song data for a row, in the shape openPlaylistManager reads. */
@@ -333,23 +364,32 @@ const { plugin, customElementName } = definePluginContext({
         }
         log('Extracted song data from DOM:', songData);
       } else {
-        // Search/artist view items without data-item-id: build it from what is there
-        const titleEl = element.querySelector('.content-title .title-text');
+        // Search/artist view items without data-item-id: build it from what is there.
+        // The id can sit in an attribute or in Cider's Vue data, and the artist on an
+        // artist page is often only in the page header, so the shared readers are used.
         const possibleId =
           element.getAttribute('data-song-id') ||
           element.getAttribute('data-track-id') ||
-          element.id;
+          element.id ||
+          resolveRowSongId(element);
+        const meta = extractTrackMeta(element);
+        // What the row doesn't show (the artist on an artist page, say) may still be in Cider's own data
+        const vueAttrs = mediaItemFromVue(element)?.attributes ?? {};
+        const title = meta.title || String(vueAttrs.name ?? '');
 
-        if (titleEl && possibleId) {
-          const artworkUrl = element.querySelector<HTMLImageElement>('.artwork img')?.src || '';
+        if (title && possibleId) {
           songData = {
             id: possibleId,
             type: 'songs',
             attributes: {
-              name: textOf(titleEl) || 'Unknown Song',
-              artistName: queryText(element, ['.content-artist']) || 'Unknown Artist',
-              albumName: parseAlbumName(queryText(element, ['.content-album'])),
-              artwork: artworkUrl ? { url: artworkUrl } : undefined,
+              name: title,
+              artistName: meta.artist || String(vueAttrs.artistName ?? '') || 'Unknown Artist',
+              albumName: meta.album || parseAlbumName(String(vueAttrs.albumName ?? '')),
+              artwork: meta.artwork
+                ? { url: meta.artwork }
+                : vueAttrs.artwork?.url
+                  ? { url: String(vueAttrs.artwork.url) }
+                  : undefined,
             },
           };
           log('Extracted song data from search/artist view:', songData);
@@ -397,37 +437,294 @@ const { plugin, customElementName } = definePluginContext({
 
     // ── Opening the modals ───────────────────────────────────────────────────
 
+    // Albums
+    // Right-clicking an album (or pressing the button on an album row) adds all of
+    // its songs instead of one.
+
+    const ALBUM_TYPES = new Set(['albums', 'library-albums']);
+    // Things the context menu also shows up on that are neither songs nor albums
+    const UNSUPPORTED_TYPES = new Set([
+      'artists',
+      'library-artists',
+      'playlists',
+      'library-playlists',
+      'stations',
+      'apple-curators',
+      'curators',
+      'activities',
+      'record-labels',
+    ]);
+
+    interface AlbumTarget {
+      id: string;
+      title: string;
+      artist: string;
+      artwork: string;
+    }
+
+    /** An Apple artwork URL with its {w}x{h} placeholders filled in. */
+    const sizeArtwork = (url: unknown, size = 300): string =>
+      typeof url === 'string'
+        ? url.replace('{w}', String(size)).replace('{h}', String(size)).replace('{f}', 'jpg')
+        : '';
+
+    /** The item a context menu was given, and what Cider sometimes wraps it in. */
+    const itemCandidates = (item: any): any[] => [item, item?.mediaItem, item?._data, item?.rawItem];
+
+    /** The album a media item describes, or null if it is something else. */
+    function albumFromMediaItem(candidate: any): AlbumTarget | null {
+      if (!candidate || typeof candidate !== 'object') return null;
+      if (!ALBUM_TYPES.has(String(candidate.type ?? '')) || candidate.id == null) return null;
+      const attrs = candidate.attributes ?? {};
+      return {
+        id: String(candidate.id),
+        title: String(attrs.name ?? ''),
+        artist: String(attrs.artistName ?? ''),
+        artwork: sizeArtwork(attrs.artwork?.url),
+      };
+    }
+
     /**
-     * Function to open the modal with song data
+     * The album a row or card stands for, or null for a song row. Cider's own data
+     * is asked first, then the row's data attributes. Whatever is missing here
+     * (the title, the artist) the manager fills in from the album's songs.
      */
-    function openPlaylistManagerModal(songId: string | number, songTitle: string, songArtist: string, songAlbum?: string, songArtwork?: string) {
-      // Convert songId to string immediately
-      const songIdStr = String(songId);
+    function albumFromRow(row: HTMLElement): AlbumTarget | null {
+      const fromVue = albumFromMediaItem(mediaItemFromVue(row));
+      if (fromVue) return fromVue;
 
-      log('Opening modal:', songIdStr);
+      const id = row.dataset.itemId;
+      if (!id || !ALBUM_TYPES.has(row.dataset.itemType ?? '')) return null;
+      const image = row.querySelector<HTMLImageElement>('img')?.src;
+      return {
+        id,
+        title: queryText(row, ['.content-title .title-text', '.title-text']),
+        artist: '',
+        artwork: isRealImage(image) ? image : '',
+      };
+    }
 
-      if (!songIdStr || songIdStr === 'undefined' || songIdStr === 'null') {
-        DialogAPI.createAlert("Invalid song ID provided.");
+    /** True for a song row, so an album reported alongside one (its container) is ignored. */
+    function isSongRow(row: HTMLElement): boolean {
+      const type = row.dataset.itemType ?? '';
+      if (type === 'songs' || type === 'library-songs') return true;
+      if (String(mediaItemFromVue(row)?.type ?? '').endsWith('songs')) return true;
+      return row.matches('.library-song-item, .album-track') || (row.matches('.ri-list-item') && !ALBUM_TYPES.has(type));
+    }
+
+    /** The album a context menu was opened on, or null when it was opened on a song. */
+    function albumForMenu(row: HTMLElement | null, item: any): AlbumTarget | null {
+      if (row) {
+        const fromRow = albumFromRow(row);
+        if (fromRow) return fromRow;
+        if (isSongRow(row)) return null;
+      }
+      for (const candidate of itemCandidates(item)) {
+        const album = albumFromMediaItem(candidate);
+        if (album) return album;
+      }
+      return null;
+    }
+
+    const looseKey = (text: unknown) =>
+      String(text ?? '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, '');
+
+    /**
+     * Fills in what a row couldn't show (the artist on an artist page, say) from
+     * menu data that describes the same song. Returns a copy: Cider's own objects
+     * are never changed.
+     */
+    function completeFromItems(songData: any, candidates: any[]): any {
+      const attrs = songData?.attributes;
+      if (!attrs) return songData;
+      const missingArtist = !attrs.artistName || attrs.artistName === 'Unknown Artist';
+      if (!missingArtist && attrs.albumName && attrs.artwork?.url) return songData;
+
+      for (const candidate of candidates) {
+        const found = candidate?.attributes;
+        if (!found?.name) continue;
+        if (!String(candidate.type ?? 'songs').endsWith('songs')) continue;
+        const sameSong =
+          (songData.id != null && candidate.id != null && String(candidate.id) === String(songData.id)) ||
+          looseKey(found.name) === looseKey(attrs.name);
+        if (!sameSong) continue;
+
+        return {
+          ...songData,
+          attributes: {
+            ...attrs,
+            artistName: missingArtist ? found.artistName || attrs.artistName : attrs.artistName,
+            albumName: attrs.albumName || parseAlbumName(String(found.albumName ?? '')),
+            artwork: attrs.artwork?.url
+              ? attrs.artwork
+              : found.artwork?.url
+                ? { url: String(found.artwork.url) }
+                : attrs.artwork,
+          },
+        };
+      }
+      return songData;
+    }
+
+    // ── Finding what a page gives no ID for ──────────────────────────────────
+    // Artist pages put no ID on a song row, and an album page's header carries
+    // none either. Cider's own data is asked first; only when that has nothing
+    // is the song or album searched for in the Apple Music catalog, by what the
+    // page shows of it (see utils/lookup.ts).
+
+    /** Runs a lookup, with a toast if it takes long enough to notice. */
+    async function withLookupToast<T>(message: string, work: () => Promise<T>): Promise<T> {
+      let toast = null as ToastHandle | null;
+      const timer = setTimeout(() => {
+        toast = showToast(message, 'info', { persist: true });
+      }, 400);
+      try {
+        return await work();
+      } finally {
+        clearTimeout(timer);
+        toast?.dismiss();
+      }
+    }
+
+    interface SongHint {
+      title: string;
+      artist: string;
+      album: string;
+      artwork: string;
+    }
+
+    /** What a song row shows of its song, with the menu's own item filling in what the row doesn't. */
+    function songHintFromRow(row: HTMLElement, candidates: any[]): SongHint | null {
+      const meta = extractTrackMeta(row);
+      const vueAttrs = mediaItemFromVue(row)?.attributes ?? {};
+      const title = meta.title || String(vueAttrs.name ?? '');
+      if (!title) return null;
+
+      const shown = completeFromItems(
+        {
+          id: '',
+          type: 'songs',
+          attributes: {
+            name: title,
+            artistName: meta.artist || String(vueAttrs.artistName ?? '') || 'Unknown Artist',
+            albumName: meta.album || parseAlbumName(String(vueAttrs.albumName ?? '')),
+            artwork: meta.artwork ? { url: meta.artwork } : undefined,
+          },
+        },
+        candidates
+      );
+      const attrs = shown.attributes ?? {};
+      return {
+        title,
+        artist: attrs.artistName === 'Unknown Artist' ? '' : String(attrs.artistName ?? ''),
+        album: String(attrs.albumName ?? ''),
+        artwork: sizeArtwork(attrs.artwork?.url),
+      };
+    }
+
+    /** Opens the manager for a song found by name, or says why it couldn't be. */
+    async function openSongFromLookup(hint: SongHint) {
+      let found: CatalogSong | null = null;
+      try {
+        found = await withLookupToast('Finding this song…', () => findCatalogSong(hint));
+      } catch (error) {
+        console.error('[PlaylistManager] Catalog search for a song failed:', error);
+        void showError(
+          "Couldn't look this song up",
+          'Searching Apple Music failed. Check your connection and try again.'
+        );
         return;
       }
 
-      // Use createModal
+      if (!found) {
+        void showError(
+          "Couldn't identify this song",
+          `"${hint.title}" has no ID on this page, and no matching song turned up in Apple Music. ` +
+            'Try adding it from its album or a playlist instead.'
+        );
+        return;
+      }
+
+      log('Found the song in the catalog:', found);
+      // The catalog's own details go with its ID, so they describe the same release
+      openPlaylistManagerModal(
+        found.id,
+        found.title || hint.title,
+        found.artist || hint.artist,
+        found.album || hint.album,
+        found.artwork || hint.artwork
+      );
+    }
+
+    interface AlbumHeader {
+      title: string;
+      artist: string;
+      trackCount: number;
+    }
+
+    /** What an album page's header shows of its album, or null when the click wasn't in one. */
+    function albumFromHeader(from: Element): AlbumHeader | null {
+      const header = from.closest('.album-header');
+      if (!header) return null;
+
+      const title = queryText(header, ['.title-text', '.album-title']);
+      if (!title) return null;
+      const artist = queryText(header, ['.artist-chips .chip-name', '.artist-chip .chip-name', '.album-artist']);
+
+      // The track count tells the standard edition from the deluxe one ("21 tracks")
+      let trackCount = 0;
+      for (const chip of Array.from(header.querySelectorAll('.meta-chip'))) {
+        const count = textOf(chip).match(/(\d+)\s+(?:tracks?|songs?)\b/i);
+        if (count) {
+          trackCount = Number(count[1]);
+          break;
+        }
+      }
+      return { title, artist, trackCount };
+    }
+
+    /** Opens the manager for an album found by name, or says why it couldn't be. */
+    async function openAlbumFromHeader(header: AlbumHeader) {
+      let found: CatalogAlbum | null = null;
+      try {
+        found = await withLookupToast('Finding this album…', () => findCatalogAlbum(header));
+      } catch (error) {
+        console.error('[PlaylistManager] Catalog search for an album failed:', error);
+        void showError(
+          "Couldn't look this album up",
+          'Searching Apple Music failed. Check your connection and try again.'
+        );
+        return;
+      }
+
+      if (!found) {
+        void showError(
+          "Couldn't identify this album",
+          `"${header.title}" has no ID on this page, and no matching album turned up in Apple Music.`
+        );
+        return;
+      }
+
+      log('Found the album in the catalog:', found);
+      openAlbumManagerModal(found.id, found.title || header.title, found.artist || header.artist, found.artwork);
+    }
+
+    /** Builds the manager and shows it. Songs and albums differ only in the props. */
+    function mountManagerModal(modalProps: Record<string, unknown>) {
       const { openDialog, closeDialog, dialogElement } = createModal({
         escClose: true,
       });
 
-      // Create the custom element with a unique timestamp to force remount
+      // Create the custom element fresh each time so it always mounts anew
       const content = document.createElement(
         customElementName("playlist-manager-modal")
       ) as any;
 
       // Set props on the custom element
       content._props = {
-        songId: songIdStr,
-        songTitle: songTitle,
-        songArtist: songArtist,
-        songAlbum: songAlbum || '',
-        songArtwork: songArtwork || '',
+        ...modalProps,
         onClose: () => {
           // Remove the element to ensure fresh mount next time
           if (content.parentNode) {
@@ -445,11 +742,54 @@ const { plugin, customElementName } = definePluginContext({
     }
 
     /**
-     * Function to open the playlist manager from context menu
+     * Function to open the modal with song data
      */
-    function openPlaylistManager(item: any) {
-      log('Full item object:', item);
+    function openPlaylistManagerModal(songId: string | number, songTitle: string, songArtist: string, songAlbum?: string, songArtwork?: string) {
+      // Convert songId to string immediately
+      const songIdStr = String(songId);
 
+      log('Opening modal:', songIdStr);
+
+      if (!songIdStr || songIdStr === 'undefined' || songIdStr === 'null') {
+        void showError("Can't open the playlist manager", "That song doesn't have a usable ID.");
+        return;
+      }
+
+      mountManagerModal({
+        songId: songIdStr,
+        songTitle: songTitle,
+        songArtist: songArtist,
+        songAlbum: songAlbum || '',
+        songArtwork: songArtwork || '',
+      });
+    }
+
+    /**
+     * Function to open the modal for a whole album. The title, artist and artwork
+     * are optional: the manager reads them from the album's songs when they're missing.
+     */
+    function openAlbumManagerModal(albumId: string | number, albumTitle = '', albumArtist = '', albumArtwork = '') {
+      const albumIdStr = String(albumId);
+
+      log('Opening modal for album:', albumIdStr);
+
+      if (!albumIdStr || albumIdStr === 'undefined' || albumIdStr === 'null') {
+        void showError("Can't open the playlist manager", "That album doesn't have a usable ID.");
+        return;
+      }
+
+      mountManagerModal({
+        songId: '',
+        songTitle: albumTitle,
+        songArtist: albumArtist,
+        songAlbum: '',
+        songArtwork: albumArtwork,
+        albumId: albumIdStr,
+      });
+    }
+
+    /** The song ID in a menu item, looking in every place Cider has been seen to put it. */
+    function songIdFromItem(item: any): string {
       // Try multiple ways to get the song ID
       let songId = item?.id;
 
@@ -499,6 +839,16 @@ const { plugin, customElementName } = definePluginContext({
                  item.rawItem.attributes?.playParams?.catalogId;
       }
 
+      return songId ? String(songId) : '';
+    }
+
+    /**
+     * Function to open the playlist manager from context menu
+     */
+    function openPlaylistManager(item: any) {
+      log('Full item object:', item);
+
+      const songId = songIdFromItem(item);
       const songTitle = item?.attributes?.name ||
                         item?.mediaItem?.attributes?.name ||
                         item?._data?.attributes?.name ||
@@ -544,7 +894,10 @@ const { plugin, customElementName } = definePluginContext({
           has_data: !!item?._data,
           hasRawItem: !!item?.rawItem,
         });
-        DialogAPI.createAlert("Unable to identify the song. Please try again or use window.openPlaylistManager('songId', 'title', 'artist') in console.");
+        void showError(
+          "Couldn't identify this song",
+          "Please try again. You can also run window.openPlaylistManager('songId', 'title', 'artist') in the console."
+        );
         return;
       }
 
@@ -552,27 +905,54 @@ const { plugin, customElementName } = definePluginContext({
     }
 
     /**
-     * Store the last right-clicked element to get song data from it
+     * Where the context menu that is about to run our entry came from.
+     *
+     * It is replaced on every right-click and every "..." click, including ones
+     * that are not on a track row (the now-playing bar, page headers). Before,
+     * only clicks inside a track row were recorded, so a menu opened anywhere
+     * else was answered with whichever row had been clicked last: the wrong
+     * song, or no song at all when nothing had been clicked yet.
      */
-    let lastRightClickedElement: HTMLElement | null = null;
+    let menuSource: { element: Element; nowPlaying: boolean } | null = null;
 
-    // Add global right-click listener to capture the target element
-    document.addEventListener('contextmenu', (e) => {
-      lastRightClickedElement = e.target as HTMLElement;
-    }, true);
+    // The player bar. Its "..." button has no track row around it.
+    const NOW_PLAYING_SELECTOR =
+      '.player-info, .lcd-info, [sfc-name="AMPMetadataMojave"], [sfc-name="AMPLCDGlass"]';
 
-    // Also capture clicks on menu buttons (the "..." button)
+    function rememberMenuSource(target: EventTarget | null) {
+      if (!(target instanceof Element)) {
+        menuSource = null;
+        return;
+      }
+      menuSource = { element: target, nowPlaying: !!target.closest(NOW_PLAYING_SELECTOR) };
+      log('Context menu source:', menuSource);
+    }
+
+    // Right-click anywhere
+    document.addEventListener('contextmenu', (e) => rememberMenuSource(e.target), true);
+
+    // The "..." buttons. [data-show-context-menu] is Cider's own marker for them
+    // (the now-playing one has it). A plain .menu-btn only counts inside a track
+    // row or the player bar, so nothing in the open menu can overwrite the source.
     document.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
-      // Check if we clicked on a menu button or its children
-      const menuBtn = target.closest('.menu-btn');
-      if (menuBtn) {
-        // Find the parent song item
-        const songItem = menuBtn.closest(TRACK_ROW_SELECTOR);
-        if (songItem) {
-          lastRightClickedElement = songItem as HTMLElement;
-          log('Menu button clicked, storing song element:', lastRightClickedElement);
-        }
+      if (!(e.target instanceof Element)) return;
+
+      const trigger = e.target.closest('[data-show-context-menu]');
+      if (trigger) {
+        rememberMenuSource(trigger);
+        return;
+      }
+
+      // The album header's "..." button isn't one of Cider's marked context-menu triggers
+      const headerMenuBtn = e.target.closest('.album-header .more-action-btn');
+      if (headerMenuBtn) {
+        rememberMenuSource(headerMenuBtn);
+        return;
+      }
+
+      const menuBtn = e.target.closest('.menu-btn');
+      if (menuBtn && (menuBtn.closest(TRACK_ROW_SELECTOR) || menuBtn.closest(NOW_PLAYING_SELECTOR))) {
+        rememberMenuSource(menuBtn);
       }
     }, true);
 
@@ -582,18 +962,70 @@ const { plugin, customElementName } = definePluginContext({
     addMediaItemContextMenuEntry({
       label: "Add to Playlist",
       onClick(item: any) {
-        log('Context menu click, item:', item, 'element:', lastRightClickedElement);
+        // Use the source once, so a menu opened some other way later on can't reuse it
+        const source = menuSource;
+        menuSource = null;
+        log('Context menu click, item:', item, 'source:', source);
+
+        // Opened from the now-playing bar: there is no row to read, so ask the
+        // player what is playing (same lookup as the bar's Add to Playlist button)
+        if (source?.nowPlaying) {
+          void openForNowPlaying();
+          return;
+        }
 
         // The actual song data might be in the event or we need to get it from the current track
         // Try to get from MusicKit's current queue or nowPlayingItem
         const musicKit = (window as any).MusicKit?.getInstance();
 
-        // Option 1: Try to get from the last right-clicked element
+        const row = source ? findMediaRow(source.element as HTMLElement) : null;
+
+        // An album: add all of its songs rather than one
+        const album = albumForMenu(row, item);
+        if (album) {
+          log('Menu opened on an album:', album);
+          openAlbumManagerModal(album.id, album.title, album.artist, album.artwork);
+          return;
+        }
+
+        // Artists, playlists and the like have no song to add
+        const unsupported = itemCandidates(item).find((candidate) =>
+          UNSUPPORTED_TYPES.has(String(candidate?.type ?? ''))
+        );
+        if (unsupported && !(row && isSongRow(row))) {
+          void showError(
+            "Can't add this to a playlist",
+            "Add to Playlist works on songs and albums. Right-click a song or an album instead."
+          );
+          return;
+        }
+
+        // An album page's header shows its album but carries no ID: search for it by what it shows
+        const header = source ? albumFromHeader(source.element) : null;
+        if (header) {
+          log('Menu opened on an album header:', header);
+          void openAlbumFromHeader(header);
+          return;
+        }
+
+        // Option 1: Try to get from the element the menu was opened on
         let songData: any = null;
-        const row = lastRightClickedElement ? findMediaRow(lastRightClickedElement) : null;
         if (row) {
           log('Found media item element:', row);
           songData = songDataFromRow(row);
+          // The row may not show everything (the artist, on an artist page): the menu's own item can
+          if (songData) songData = completeFromItems(songData, itemCandidates(item));
+        }
+
+        // The row shows a song, but neither the row nor the menu's item has its ID (artist pages):
+        // find the song in the catalog by what the row shows, rather than guessing from what is playing
+        if (!songData && row && !songIdFromItem(item)) {
+          const hint = songHintFromRow(row, itemCandidates(item));
+          if (hint) {
+            log('No song ID on the row, looking it up by name:', hint);
+            void openSongFromLookup(hint);
+            return;
+          }
         }
 
         // Option 2: If item is the actual song data (not a proxy with label/onClick)
@@ -635,9 +1067,10 @@ const { plugin, customElementName } = definePluginContext({
             hasApp: !!(window as any).app,
             hasCider: !!(window as any).Cider,
           });
-          DialogAPI.createAlert(
-            "Unable to identify the song. This feature only works when right-clicking on a song in your library or playlist. " +
-            "You can also use window.openPlaylistManager('songId', 'title', 'artist') in the console."
+          void showError(
+            "Couldn't identify this song",
+            "Try right-clicking (or using the ... button) on a song in a playlist, album, artist page or your library. " +
+              "You can also run window.openPlaylistManager('songId', 'title', 'artist') in the console."
           );
         }
       },
@@ -671,6 +1104,7 @@ const { plugin, customElementName } = definePluginContext({
 
     // Expose for testing
     (window as any).openPlaylistManager = openPlaylistManagerModal;
+    (window as any).openPlaylistManagerForAlbum = openAlbumManagerModal;
     (window as any).openPlaylistSettings = openSettingsModal;
 
     console.log('[PlaylistManager] Loaded');
@@ -723,12 +1157,18 @@ const { plugin, customElementName } = definePluginContext({
           btn.onclick = (e) => {
             e.stopPropagation();
 
+            const album = albumFromRow(element);
+            if (album) {
+              openAlbumManagerModal(album.id, album.title, album.artist, album.artwork);
+              return;
+            }
+
             const songId = resolveRowSongId(element);
             log('Inline button song ID:', songId);
 
             if (!songId) {
               console.error('[PlaylistManager] Could not extract song ID from track element', element);
-              DialogAPI.createAlert('Unable to identify song. Please use the context menu instead.');
+              void showError("Couldn't identify this song", 'Please use the right-click menu on the song instead.');
               return;
             }
 
@@ -952,9 +1392,9 @@ const { plugin, customElementName } = definePluginContext({
 
       if (!songId) {
         console.error('[PlaylistManager] Could not extract song ID');
-        DialogAPI.createAlert(
-          'Unable to identify the currently playing song. ' +
-          'Please try the context menu on the track row instead.'
+        void showError(
+          "Couldn't identify the playing song",
+          'Please use the right-click menu on the song in a playlist or album instead.'
         );
         return;
       }

@@ -30,7 +30,13 @@ export interface PlaylistBackend {
   listPlaylists(shouldStop?: () => boolean): Promise<any[]>;
   /** Every track of a playlist, in Apple's shape. Empty for an empty playlist. */
   listTracks(playlistId: string): Promise<any[]>;
+  /** Every song of an album, in Apple's shape. Library albums have ids starting "l."; anything else is the catalog. */
+  listAlbumTracks(albumId: string): Promise<any[]>;
+  /** Catalog songs or albums matching a search, best match first, in Apple's shape. */
+  searchCatalog(term: string, type: 'songs' | 'albums', limit?: number): Promise<any[]>;
   addTrack(playlistId: string, track: TrackRef): Promise<void>;
+  /** Several songs at once, so an album is one write per playlist. */
+  addTracks(playlistId: string, tracks: TrackRef[]): Promise<void>;
   /** Removes tracks by their library ids. */
   removeTracks(playlistId: string, trackIds: string[]): Promise<void>;
 }
